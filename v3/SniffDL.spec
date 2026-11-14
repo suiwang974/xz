@@ -92,7 +92,9 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # 程序代码从不 import 这些；构建机上装了（测试依赖/科学计算包）就会被 PIL 等的可选分支顺手拖进包，白占几十 MB。
+    # 排除后由 exe --selftest 的模块清单（含 PIL.ImageTk）兜底验证没有误伤。
+    excludes=['numpy', 'scipy', 'matplotlib', 'pandas', 'pyautogui', 'IPython', 'pytest'],
     noarchive=False,
     optimize=0,
 )

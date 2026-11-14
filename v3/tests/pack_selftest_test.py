@@ -64,6 +64,21 @@ chk("spec collect_all('imageio_ffmpeg')", "collect_all('imageio_ffmpeg')" in SPE
 chk("REQUIRED_DATA 在源码树里都存在", all(PS.find_resource(r) for r, _ in PS.REQUIRED_DATA),
     [r for r, _ in PS.REQUIRED_DATA if not PS.find_resource(r)])
 
+# 3b spec excludes 不能误伤：清单里的包不在 excludes；程序代码里没有 import 被排除的包
+m = re.search(r"excludes=(\[[^\]]*\])", SPEC)
+exc = ast.literal_eval(m.group(1)) if m else []
+chk("excludes 不含清单里的任何包", not [x for x in exc if any(r == x or r.startswith(x + ".") for r in PS.REQUIRED_MODULES)], exc)
+src = [os.path.join(ROOT, f) for f in ("video_downloader.py", "sniffdl_core.py", "rpc_server.py", "netdisk_rules.py",
+                                       "pet_bridge.py", "native_host.py", "component_updates.py", "pack_selftest.py")]
+src += glob.glob(os.path.join(ROOT, "core", "*.py")) + glob.glob(os.path.join(ROOT, "sdl_speed", "*.py"))
+hits = []
+for f in src:
+    t = open(f, encoding="utf-8").read()
+    for x in exc:
+        if re.search(r"^\s*(import|from)\s+%s\b" % re.escape(x), t, re.M):
+            hits.append("%s:%s" % (os.path.basename(f), x))
+chk("程序代码不 import 被 excludes 的包（%s）" % ",".join(exc), exc and not hits, hits)
+
 # 4 check_modules：真模块过，假模块报名字
 it = PS.check_modules(["json", "core.hls"], win=False)
 chk("check_modules 真模块 → OK", it[0]["ok"] and len(it) == 1, it)
