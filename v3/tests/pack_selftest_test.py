@@ -96,8 +96,18 @@ try:
         open(fake, "w").close()
         chk("冻结形态 aria2c 不在包里 → FAIL（不许拿外部的蒙混）", not PS.check_aria2c(fake)["ok"])
         an = "aria2c.exe" if sys.platform == "win32" else "aria2c"
-        open(os.path.join(mp, an), "w").close()
-        chk("冻结形态 aria2c 在 _MEIPASS → OK", PS.check_aria2c(os.path.join(mp, an))["ok"])
+        bp = os.path.join(mp, an)
+        open(bp, "w").close()                      # 文件在、跑不起来
+        chk("冻结形态 aria2c 在包里但跑不起来 → FAIL", not PS.check_aria2c(bp)["ok"], PS.check_aria2c(bp))
+        real = shutil.which("aria2c")
+        if real and sys.platform != "win32":
+            shutil.copy(real, bp)
+        elif sys.platform != "win32":
+            with open(bp, "w") as f:
+                f.write("#!/bin/sh\necho 'aria2 version 1.37.0'\n")
+        os.chmod(bp, 0o755)
+        i = PS.check_aria2c(bp)
+        chk("冻结形态 aria2c 在 _MEIPASS 且 --version 能跑 → OK", i["ok"] and "aria2 version" in i["detail"], i)
     finally:
         if old[0] is None:
             del sys.frozen

@@ -26,12 +26,15 @@ hiddenimports += ['PIL', 'PIL._tkinter_finder', 'PIL.Image', 'PIL.ImageDraw',
 
 # 小夜 · 原生 BT 引擎需要 aria2c：把自带副本打进包根（resolve_aria2c 会优先查 _MEIPASS/程序目录旁）
 import os as _os
-_aria2_bin = _os.path.join(_os.path.dirname(_os.path.abspath(SPEC)), 'vendor', 'aria2c.exe')
+# SNIFFDL_BUNDLE_ARIA2C 可指定另一份（沙箱 Linux 试构建用本平台的 aria2c）；默认 vendor/aria2c.exe
+import sys as _sys
+_aria2_bin = _os.environ.get('SNIFFDL_BUNDLE_ARIA2C') or _os.path.join(
+    _os.path.dirname(_os.path.abspath(SPEC)), 'vendor', 'aria2c.exe' if _sys.platform == 'win32' else 'aria2c')
 if _os.path.isfile(_aria2_bin):
     datas += [(_aria2_bin, '.')]
 else:
     # 不静默：exe --selftest 的「aria2c 随包」项会因此 FAIL（CI 构建前先把官方 aria2c.exe 放进 vendor/）
-    print('⚠ vendor/aria2c.exe 不存在：产物里没有 aria2c，BT/aria2 引擎在用户机上不可用')
+    print('⚠ vendor/aria2c.exe 不存在（%s）：' % _aria2_bin + '产物里没有 aria2c，BT/aria2 引擎在用户机上不可用')
 
 # ffmpeg：video_downloader 优先用 imageio_ffmpeg 自带的 ffmpeg（合并音视频/HLS 转封装需要）。
 # collect_all 才能把它的二进制带上；缺库只告警（selftest 里 ffmpeg 是建议项）

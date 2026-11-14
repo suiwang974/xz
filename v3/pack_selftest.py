@@ -3,7 +3,7 @@
 
 只验「包打得全不全、产物能不能干活」，全离线、几秒内完成：
   1) 打包清单里的每个模块都能 import（hls / sidecar / sdl_speed / netdisk_rules / rpc_server …）
-  2) aria2c 能找到（冻结产物要求随包那份在 _MEIPASS / 程序目录）
+  2) aria2c 能找到且 --version 跑得起来（冻结产物要求随包那份在 _MEIPASS / 程序目录）
   3) 数据目录可写，含「中文 + 空格」子目录与中文文件名的写读删
   4) RPC：起来能 ping 通；shutdown 后端口真关、runtime.json 真删
   5) 托盘资源（SniffDL_tray.png / SniffDL.ico）在包里
@@ -118,14 +118,32 @@ def check_cn_dir(base):
         return _item("中文路径可写", False, "%s：%s" % (sub, str(ex)[:120]))
 
 
+def aria2c_version(path, timeout=10):
+    """真跑一次 `aria2c --version`：文件在但跑不起来（拷坏了、被拦、平台不对）也算没有。"""
+    import subprocess
+    try:
+        kw = {}
+        if sys.platform == "win32":
+            kw["creationflags"] = 0x08000000          # CREATE_NO_WINDOW：窗口版 exe 里别闪黑框
+        r = subprocess.run([path, "--version"], capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, **kw)
+        first = ((r.stdout or b"").decode("utf-8", "replace").strip().splitlines() or [""])[0]
+        return first if r.returncode == 0 and "aria2" in first.lower() else None
+    except Exception:
+        return None
+
+
 def check_aria2c(found_path):
-    """found_path 来自 V.resolve_aria2c。冻结产物额外要求随包那份存在（用户机器上不能指望 PATH）。"""
-    if not found_path or not os.path.exists(found_path):
-        return _item("aria2c 可找到", False, "没找到（源码运行放 PATH，exe 由 spec 打进包根）")
+    """found_path 来自 V.resolve_aria2c。冻结产物额外要求随包那份存在且能跑（用户机器上不能指望 PATH）。"""
     if is_frozen():
         bundled = find_resource("aria2c.exe" if sys.platform == "win32" else "aria2c")
-        return _item("aria2c 随包", bool(bundled), bundled or "包里没有 aria2c，%s 是外部的" % found_path)
-    return _item("aria2c 可找到", True, found_path)
+        if not bundled:
+            return _item("aria2c 随包", False, "包里没有 aria2c（找到的是外部的：%s）" % (found_path or "无"))
+        v = aria2c_version(bundled)
+        return _item("aria2c 随包", bool(v), "%s  %s" % (bundled, v or "跑不起来（--version 失败）"))
+    if not found_path or not os.path.exists(found_path):
+        return _item("aria2c 可找到", False, "没找到（源码运行放 PATH，exe 由 spec 打进包根）")
+    v = aria2c_version(found_path)
+    return _item("aria2c 可找到", bool(v), "%s  %s" % (found_path, v or "跑不起来（--version 失败）"))
 
 
 def check_resources(required=None):

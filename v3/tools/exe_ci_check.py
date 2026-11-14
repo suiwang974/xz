@@ -58,6 +58,22 @@ def dir_size(path):
     return tot, n
 
 
+def top_dirs(path, n=6):
+    """体积大户：产物根和 _internal 下一级条目按大小排序（看 playwright/ffmpeg 之类谁占地方）。"""
+    rows = []
+    for base in (path, os.path.join(path, "_internal")):
+        if not os.path.isdir(base):
+            continue
+        for e in os.listdir(base):
+            fp = os.path.join(base, e)
+            if fp == os.path.join(path, "_internal"):
+                continue
+            sz = dir_size(fp)[0] if os.path.isdir(fp) else os.path.getsize(fp)
+            rows.append((sz, os.path.relpath(fp, path).replace("\\", "/")))
+    rows.sort(reverse=True)
+    return rows[:n]
+
+
 def exe_cmd(exe):
     """真 exe 直接跑；.py 用当前解释器代跑（沙箱验流程用）。"""
     return [sys.executable, exe] if exe.lower().endswith(".py") else [exe]
@@ -332,6 +348,7 @@ def render_summary(info):
          "| 项 | 结果 |", "|---|---|",
          "| 产物 | `%s` |" % info.get("exe"),
          "| 目录大小 | %s（%s 个文件） |" % (fmt_mb(info.get("dist_bytes") or 0), info.get("dist_files")),
+         "| 体积大户 | %s |" % "，".join("%s %s" % (n, fmt_mb(b)) for b, n in (info.get("top") or [])),
          "| --selftest | %s（rc=%s，%ss） |" % (st.get("why"), st.get("rc"), st.get("secs")),
          "| 冷启动到 READY（--core） | %s |" % (("%ss" % core["ready_s"]) if core.get("ready_s") is not None else "未就绪"),
          "| 真实下载 + sha256 | %s（引擎 %s） |" % ("通过" if core.get("dl_ok") else "失败", core.get("engine")),
@@ -365,7 +382,7 @@ def main(argv=None):
     os.makedirs(out, exist_ok=True)
     dist = os.path.abspath(a.dist or os.path.dirname(exe))
     nbytes, nfiles = dir_size(dist)
-    info = {"exe": exe, "dist": dist, "dist_bytes": nbytes, "dist_files": nfiles}
+    info = {"exe": exe, "dist": dist, "dist_bytes": nbytes, "dist_files": nfiles, "top": top_dirs(dist)}
     print("产物目录 %s：%s，%d 个文件" % (dist, fmt_mb(nbytes), nfiles), flush=True)
     info["selftest"] = run_selftest(exe, out)
     if not a.skip_core:
