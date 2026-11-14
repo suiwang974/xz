@@ -293,6 +293,7 @@ def run_core_download(exe, out_dir, ready_timeout=90, dl_timeout=120):
         if info:
             res["ready_s"] = round(time.time() - t0, 2)
             port = int(info["port"])
+            print("冷启动到 READY：%.2fs" % res["ready_s"], flush=True)
         if not chk("exe --core 冷启动到 READY（runtime.json + ping）", info,
                    "rc=%s 超时 %ss" % (proc.poll(), ready_timeout)):
             return res
@@ -397,7 +398,10 @@ def main(argv=None):
     if a.summary:
         with open(a.summary, "a", encoding="utf-8") as f:
             f.write(md + "\n")
-    print("exe_ci_check: %d/%d 通过" % (sum(r["ok"] for r in RESULTS), len(RESULTS)), flush=True)
+    print("体积大户：" + "，".join("%s %s" % (n, fmt_mb(b)) for b, n in info["top"]), flush=True)
+    print("exe_ci_check: %d/%d 通过 | 目录 %s | 冷启动 READY %ss | selftest %s/%s" % (
+        sum(r["ok"] for r in RESULTS), len(RESULTS), fmt_mb(nbytes), (info.get("core") or {}).get("ready_s"),
+        info["selftest"]["x"], info["selftest"]["y"]), flush=True)
     return 0 if info["ok"] else 1
 
 
