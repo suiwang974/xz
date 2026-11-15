@@ -604,6 +604,25 @@ def g_linkswift():
     check("无 token tellStatus 可查", (j.get("result") or {}).get("status") in ("complete", "active"), j)
     j = raw_rpc("aria2.tellStopped", [0, 1000], token=None)
     check("无 token tellStopped 含该任务", any(x.get("gid") == gid for x in (j.get("result") or [])), j)
+    # 计划10（11-15 rn）：v3 流程补断言——严格参数与 aria2 一致、空 token: 前缀、批量推送
+    j = raw_rpc("aria2.addUri", [url_of(name), {"dir": OUT}], token=None)
+    check("LinkSwift 组：纯字符串 uri 报 -32602（真 aria2 同款）", (j.get("error") or {}).get("code") == -32602, j)
+    name2 = "ls_b.bin"
+    Files.add(name2, 2 * MB)
+    j = raw_rpc("aria2.addUri", ["token:", [url_of(name2)], {"out": name2, "dir": OUT, "header": ["Cookie: " + ck]}], token=None)
+    g2 = j.get("result")
+    check("LinkSwift 组：带空 \"token:\" 前缀的 addUri 被接受", isinstance(g2, str) and len(g2) == 16, j)
+    if g2:
+        finish_ok("LinkSwift 空 token 前缀任务", g2, name2, 40)
+    j = raw_rpc("system.multicall", [[{"methodName": "aria2.tellStatus", "params": ["token:", gid, ["gid", "status"]]},
+                                      {"methodName": "aria2.addUri", "params": ["token:", "http://x/plain"]}]], token=None)
+    r = j.get("result") or []
+    check("LinkSwift 组：multicall 子调用 tellStatus 按 keys 返回、纯字符串 addUri 子调用单独报错",
+          len(r) == 2 and isinstance(r[0], list) and set(r[0][0]) == {"gid", "status"} and isinstance(r[1], dict)
+          and r[1].get("code") == -32602, j)
+    j = raw_rpc("system.listMethods", [], token=None)
+    lm = j.get("result") or []
+    check("LinkSwift 组：listMethods 无 token 可调且无重复", "aria2.addUri" in lm and len(lm) == len(set(lm)), len(lm))
 
 
 def _mk_torrent(tag, announce):

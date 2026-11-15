@@ -17,6 +17,6 @@
 | 19 外挂引擎/提示音 | tests/sidecar_test.py、ui_sound.py、ui_tools.py | 未进 |
 | 20 网盘 v3 | tools/netdisk_e2e.py --v3 | netdisk_e2e 已进 |
 | 22 计划任务 | tests/resume_edge_e2e.py sched 组 | 未进 |
-| 24 嗅探浏览器 | tests/sniff_browser_test.py、sniff_browser_unit.js | 未进（Windows 未实测） |
-| 25 速度对比 | tests/speed_e2e.py | 未进 |
-| 26 非 latin-1 请求头 | tests/header_latin1_test.py | 未进 |
+| 24 嗅探浏览器 | tests/sniff_browser_test.py、sniff_browser_unit.js | 已进 wintest.yml 7b/7c（11-15）；Windows 结果见 docs/进度.md 11-15 节 |
+| 25 速度对比 | tests/speed_e2e.py | 已进 wintest.yml 7e（11-15）；Windows 结果见 docs/进度.md 11-15 节 |
+| 26 非 latin-1 请求头 | tests/header_latin1_test.py | 已进 wintest.yml 7d（11-15）；Windows 结果见 docs/进度.md 11-15 节 |

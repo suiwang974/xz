@@ -180,6 +180,40 @@ async function getRules(force) {
   } catch (e) {}
   return rulesCache;
 }
+// A3 缺口（11-15）：下载接管路径遇到内核离线 → 先经 Native Messaging 拉起内核再判定；拉起失败/超时/关了自动拉起才交回浏览器。
+// 返回最终的 rulesCache（mode 仍为 offline 即交回浏览器）。self.__sdlLaunchLog 记每次拉起结果（测试/排障用）。
+self.__sdlLaunchLog = [];
+async function ensureRules(force) {
+  let rc = await getRules(force);
+  if (rc.mode !== "offline") return rc;
+  const c = await cfg();
+  if (c.autoLaunch === false) { self.__sdlLaunchLog.push({ t: Date.now(), skip: "autoLaunch=off" }); return rc; }
+  if (Date.now() - launchFailAt <= 60000) { self.__sdlLaunchLog.push({ t: Date.now(), skip: "cooldown" }); return rc; }
+  const r = await launchSniffDL(c.port);
+  self.__sdlLaunchLog.push({ t: Date.now(), ok: !!(r && r.ok), error: (r && r.error) || "" });
+  if (!(r && r.ok)) {
+    launchFailAt = Date.now();
+    rc = Object.assign({}, rc, { error: "SniffDL 没有运行，自动拉起失败（" + ((r && r.error) || "未知原因") + "）" });
+    rulesCache = Object.assign({}, rulesCache, { error: rc.error });
+    return rc;
+  }
+  for (let i = 0; i < 8; i++) {           // 端口刚开时内核可能还没注册完方法：短暂重试读规则
+    rc = await getRules(true);
+    if (rc.mode !== "offline") return rc;
+    await new Promise((res) => setTimeout(res, 250));
+  }
+  return rc;
+}
+// 交回浏览器重下：POST 表单下载必须带回原 POST 体（否则 GET 重下会 400/拿到错内容）
+async function redownloadInBrowser(url) {
+  const pd = postGet(url);
+  const opt = { url };
+  if (pd) { opt.method = "POST"; opt.body = pd; opt.headers = [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }]; }
+  try { await chrome.downloads.download(opt); } catch (e) {
+    try { if (pd) await chrome.downloads.download({ url, method: "POST", body: pd }); } catch (_) {}
+  }
+}
+self.__sdlEnsureRules = ensureRules;
 // A16：内核规则 ∪ 扩展自己的设置（类型清单/站点名单），再加 header_judge
 function mergeRules(r, c) {
   const uni = (a, b) => Array.from(new Set([...(a || []), ...(b || [])]));
@@ -359,9 +393,13 @@ async function handleClickDl(msg, tab) {
   const url = (msg.url || "").trim();
   const tabId = (tab && tab.id != null) ? tab.id : -1;
   const pageUrl = msg.referer || (tab && tab.url) || "";
-  const rc = await getRules(true);
-  const backToBrowser = async () => { await markBypass(tabId, url); try { await chrome.downloads.download({ url }); } catch (e) {} };
-  if (rc.mode === "offline") { notifyOffline(rc.error); await backToBrowser(); return { ok: false, offline: true, error: rc.error }; }
+  const rc = await ensureRules(true);
+  const backToBrowser = async () => { await markBypass(tabId, url); await redownloadInBrowser(url); };
+  if (rc.mode === "offline") {
+    notifyOffline(rc.error);
+    logDecision({ id: -1, url }, { take: false, via: "click", why: "内核离线，放行浏览器" + (rc.error && rc.error.indexOf("拉起") >= 0 ? "（自动拉起失败）" : "") });
+    await backToBrowser(); return { ok: false, offline: true, error: rc.error };
+  }
   if (rc.mode !== "v3") return null;   // 旧桌面端：调用方走 0.6.0 网页卡
   let size = 0;
   const j = judgeByRules(rc.rules, url, pageUrl, 0, { filename: msg.filename || "" });
@@ -374,7 +412,11 @@ async function handleClickDl(msg, tab) {
     const r = await v3Take({ url, filename: msg.filename || "", referer: pageUrl, size, source: "chip" }, true, rc.rules);
     return { ok: true, taken: true, result: r };
   } catch (e) {
-    if (e.offline) { notifyOffline(e.message); await backToBrowser(); return { ok: false, offline: true, error: e.message }; }
+    if (e.offline) {
+      notifyOffline(e.message);
+      logDecision({ id: -1, url }, { take: false, via: "click", why: "内核中途离线，已交回浏览器重下" });
+      await backToBrowser(); return { ok: false, offline: true, error: e.message };
+    }
     notifyFail(url, e.message || String(e));
     return { ok: false, error: e.message || String(e) };
   }
@@ -769,8 +811,8 @@ async function decideDownload(item) {
     const nav = navFind(item.finalUrl, item.url);
     const tabId = await resolveTab(item, nav);
     if (await isBypassed(Object.assign({}, item, { tabId }))) return logDecision(item, { take: false, why: "Alt 点击 / 已交回浏览器" });
-    const rc = await getRules(false);
-    if (rc.mode === "offline") { notifyOffline(rc.error); return logDecision(item, { take: false, why: "内核离线，放行浏览器" }); }
+    const rc = await ensureRules(false);
+    if (rc.mode === "offline") { notifyOffline(rc.error); return logDecision(item, { take: false, why: "内核离线，放行浏览器" + (rc.error && rc.error.indexOf("拉起") >= 0 ? "（自动拉起失败）" : "") }); }
     let pageUrl = "";
     if (tabId >= 0) { try { const tb0 = await chrome.tabs.get(tabId); pageUrl = (tb0 && tb0.url) || ""; } catch (e) {} }
     // 文件名：DownloadItem.filename → onDeterminingFilename（浏览器按 CD / download 属性算好的）→ CD 头 → URL
@@ -805,7 +847,7 @@ async function decideDownload(item) {
       logDecision(item, { take: true, why: jr.why || "命中接管类型", filename: info.filename, referer, tabId, chain });
       try { await v3Take(info, userInit, rc.rules); }
       catch (e) {
-        if (e.offline) { notifyOffline(e.message); await markBypass(tabId, u0); try { await chrome.downloads.download({ url: u0 }); } catch (_) {} }
+        if (e.offline) { notifyOffline(e.message); logDecision(item, { take: false, why: "内核中途离线，已交回浏览器重下" }); await markBypass(tabId, u0); await redownloadInBrowser(u0); }
         else notifyFail(info.filename || u0, e.message || String(e));
       }
       return true;
@@ -1367,13 +1409,16 @@ self.__sdlLaunchSniffDL = launchSniffDL;
 
 
 // 内核不在线时经 Native Messaging（com.sniffdl.host）一键拉起 SniffDL
+const LAUNCH_TIMEOUT_MS = 20000;   // native host 自己等 10 秒；它卡死时扩展这边也必须放手
 async function launchSniffDL(port) {
   return new Promise((resolve) => {
+    const tm = setTimeout(() => resolve({ ok: false, error: "拉起超时" }), (self.__sdlLaunchTimeoutMs || LAUNCH_TIMEOUT_MS));
+    const done = (r) => { clearTimeout(tm); resolve(r); };
     try {
       chrome.runtime.sendNativeMessage("com.sniffdl.host", { action: "launch", port: port || 6800 }, (r) => {
-        if (chrome.runtime.lastError) resolve({ ok: false, error: chrome.runtime.lastError.message });
-        else resolve(r || { ok: false });
+        if (chrome.runtime.lastError) done({ ok: false, error: chrome.runtime.lastError.message });
+        else done(r || { ok: false });
       });
-    } catch (e) { resolve({ ok: false, error: String(e) }); }
+    } catch (e) { done({ ok: false, error: String(e) }); }
   });
 }

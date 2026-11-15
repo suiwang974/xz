@@ -379,7 +379,20 @@ def run_http(eng, url, outdir, name, headers, prog=None, cancel=None, conn=None,
                                     **({"max_probe_retries": 2} if meth != "GET" else {}))   # POST 非幂等：少重试
             # 计划2：控制逻辑直接跑在本线程（不再另起控制线程 + 50ms 轮询）；引擎自己每 ≤50ms 轮询 cancel，
             # 取消时与 dt.cancel() 同效果（.sdl/.sdlpart 保留）。大量小文件时每个文件少一次线程切换。
-            dt.run(cancel=cancel)
+            if hasattr(dt, "run"):
+                dt.run(cancel=cancel)
+            else:
+                # 兼容未带 run() 的 sdl_speed（公开仓库/已提交版本）：起控制线程 + 50ms 轮询取消
+                dt.start()
+                while not dt._done_evt.wait(0.05):
+                    c = False
+                    try:
+                        c = bool(cancel and cancel())
+                    except Exception:
+                        c = False
+                    if c:
+                        dt.cancel()           # 保留 .sdl/.sdlpart；state → cancelled
+                        break
             if dt.state == "cancelled":
                 _log(eng, "[直链] 动态分片已暂停/取消，进度保留（%s）" % name[:60])
                 raise abort_exc()()

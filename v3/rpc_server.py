@@ -68,6 +68,31 @@ def _page_args(params):
     return off, num
 
 
+def _keys_arg(params, idx):
+    """tellActive/tellWaiting/tellStopped 的可选 keys：缺省 None；给了就必须是字符串数组（aria2 同款）。"""
+    if len(params) <= idx or params[idx] is None:
+        return None
+    k = params[idx]
+    if not isinstance(k, list):
+        raise RpcError(-32602, "The parameter at %d has wrong type.（keys 必须是数组）" % idx)
+    return [x for x in k if isinstance(x, str)]
+
+
+def _pick(s, keys):
+    return {k: s[k] for k in keys if k in s} if keys else s
+
+
+def _gid_arg(params, idx=0):
+    """gid 必须是字符串（aria2 对数字/数组/缺参统一报参数类型错）。"""
+    if len(params) <= idx or not isinstance(params[idx], str):
+        raise RpcError(-32602, "The parameter at %d has wrong type.（gid 必须是字符串）" % idx)
+    return params[idx].strip()
+
+
+# aria2 1.35+：这两个方法不需要 secret token（AriaNg 用它探测 RPC 能力）
+NO_TOKEN_METHODS = ("system.listMethods", "system.listNotifications")
+
+
 def _slice_page(lst, off, num):
     if off < 0:
         off = max(0, len(lst) + off)
@@ -591,6 +616,9 @@ class RpcServer:
         try:
             if ctx.get("ui") and params and isinstance(params[0], str) and params[0].startswith("token:"):
                 params = params[1:]                      # 界面令牌已鉴权，顺手剥掉 aria2 token 前缀
+            elif method in NO_TOKEN_METHODS:
+                if params and isinstance(params[0], str) and params[0].startswith("token:"):
+                    params = params[1:]
             elif not ctx.get("ui"):
                 params = self._check_token(params)
             self._ctx_local.ctx = ctx
@@ -621,15 +649,21 @@ class RpcServer:
     def _dispatch(self, method, params):
         b = self.backend
         if method == "aria2.addUri":
-            uris = params[0] if params else []
-            uri = uris[0] if isinstance(uris, (list, tuple)) and uris else (uris if isinstance(uris, str) else "")
-            if not isinstance(uri, str):
+            # aria2：uris 必须是字符串数组（传纯字符串 → 参数类型错），options 必须是对象，position 必须是非负整数
+            uris = params[0] if params else None
+            if not isinstance(uris, list):
+                raise RpcError(-32602, "The parameter at 0 has wrong type.（uris 必须是数组）")
+            if not all(isinstance(x, str) for x in uris):
                 raise RpcError(-32602, "URI must be a string")
-            uri = uri.strip()
-            if not uri:
+            uris = [x.strip() for x in uris if x.strip()]
+            if not uris:
                 raise RpcError(-32602, "No URI to download")
-            options = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
-            return str(b.rpc_add_uri(uri, options))
+            if len(params) > 1 and not isinstance(params[1], dict):
+                raise RpcError(-32602, "The parameter at 1 has wrong type.（options 必须是对象）")
+            if len(params) > 2 and (isinstance(params[2], bool) or not isinstance(params[2], int) or params[2] < 0):
+                raise RpcError(-32602, "The parameter at 2 has wrong type.（position 必须是非负整数）")
+            options = params[1] if len(params) > 1 else {}
+            return str(b.rpc_add_uri(uris[0], options))
 
         if method in ("aria2.addTorrent", "aria2.addMetalink"):
             # 种子以 base64 推来（AriaNg / 各种"推送到 aria2"）：落成临时 .torrent 交给内置 BT 引擎
@@ -654,12 +688,14 @@ class RpcServer:
             return str(b.rpc_add_uri(fp, options))
 
         if method in ("aria2.remove", "aria2.forceRemove"):
-            gid = str(params[0]) if params else ""
+            gid = _gid_arg(params)
             b.rpc_remove(gid)          # 不存在的 gid 也回 gid（旧行为，扩展网页卡依赖它）
             self._recent[gid] = time.time()
             return gid
         if method in ("aria2.pause", "aria2.forcePause"):
-            gid = str(params[0]) if params else ""
+            gid = _gid_arg(params)
+            if b.rpc_struct(gid) is None:
+                raise RpcError(1, "Active Download not found for GID#%s" % gid)
             b.rpc_pause(gid)
             return gid
         if method == "aria2.pauseAll":
@@ -667,7 +703,9 @@ class RpcServer:
                 b.rpc_pause(str(t.get("gid")))
             return "OK"
         if method in ("aria2.unpause", "aria2.forceUnpause"):
-            gid = str(params[0]) if params else ""
+            gid = _gid_arg(params)
+            if b.rpc_struct(gid) is None:
+                raise RpcError(1, "GID#%s cannot be unpaused now" % gid)
             b.rpc_resume(gid)
             return gid
 
@@ -685,7 +723,7 @@ class RpcServer:
 
         if method == "aria2.tellStatus":
             # 绝大多数 aria2 前端（AriaNg / Motrix 插件 / 脚本「查看下载任务」）靠它盯单个任务
-            gid = str(params[0]) if params else ""
+            gid = _gid_arg(params)
             keys = params[1] if len(params) > 1 and isinstance(params[1], list) else None
             if keys is not None:
                 keys = [k for k in keys if isinstance(k, str)]
@@ -727,7 +765,7 @@ class RpcServer:
             except Exception:
                 return []
         if method == "aria2.getOption":
-            t = b.rpc_struct(str(params[0]) if params else "")
+            t = b.rpc_struct(_gid_arg(params))
             if t is None:
                 raise RpcError(1, "GID not found")
             o = {"dir": t.get("dir") or "", "out": t.get("name") or ""}
@@ -744,7 +782,16 @@ class RpcServer:
             for t in b.rpc_list({"active", "waiting"}):
                 b.rpc_pause(str(t.get("gid")))
             return "OK"
-        if method in ("aria2.purgeDownloadResult", "aria2.saveSession"):
+        if method == "aria2.purgeDownloadResult":
+            # aria2：清掉内存里的 complete/error/removed 结果（不碰暂停与进行中，不动磁盘成品）
+            self._recent.clear()
+            if hasattr(b, "rpc_clear_queue"):
+                try:
+                    b.rpc_clear_queue(done_only=True)
+                except Exception:
+                    pass
+            return "OK"
+        if method == "aria2.saveSession":
             return "OK"
         if method in ("aria2.shutdown", "aria2.forceShutdown"):
             return "OK"            # 外部前端无权关掉 SniffDL 本体
@@ -753,16 +800,19 @@ class RpcServer:
                     "aria2.onDownloadComplete", "aria2.onDownloadError", "aria2.onBtDownloadComplete"]
 
         if method == "aria2.tellActive":
-            return [_norm_struct(t) for t in b.rpc_list({"active"})]
+            keys = _keys_arg(params, 0)
+            return [_pick(_norm_struct(t), keys) for t in b.rpc_list({"active"})]
         if method == "aria2.tellWaiting":
             off, num = _page_args(params)
-            lst = [_norm_struct(t) for t in b.rpc_list({"waiting"})]
+            keys = _keys_arg(params, 2)
+            lst = [_pick(_norm_struct(t), keys) for t in b.rpc_list({"waiting"})]
             return _slice_page(lst, off, num)
         if method == "aria2.tellStopped":
             off, num = _page_args(params)
             # aria2 的 "stopped" = 暂停 + 完成 + 失败。记忆系统重启后把待恢复任务标成
             # paused，若这里不含 paused，重启恢复出来的队列就在界面上凭空消失。
-            lst = [_norm_struct(t) for t in
+            keys = _keys_arg(params, 2)
+            lst = [_pick(_norm_struct(t), keys) for t in
                    b.rpc_list({ST_COMPLETE, ST_ERROR, ST_PAUSED})]
             return _slice_page(lst, off, num)
 
@@ -777,7 +827,7 @@ class RpcServer:
         #      第一步几乎都是调 aria2.getVersion 验证 RPC 是否在线，缺它就判定「连不上」。----
         if method == "aria2.getVersion":
             return {"version": "1.37.0",
-                    "enabledFeatures": ["HTTPS", "Message-Checksum", "IPv6", "Metalink"]}
+                    "enabledFeatures": ["BitTorrent", "HTTPS", "Message-Checksum", "IPv6"]}
         if method == "aria2.getSessionInfo":
             return {"sessionId": "snifftdl"}
         if method == "aria2.getGlobalOption":
@@ -826,6 +876,15 @@ class RpcServer:
                     raise RpcError(1, "GID not found")
             return "OK"
         if method == "aria2.removeDownloadResult":
+            gid = _gid_arg(params)
+            if self._recent.pop(gid, None) is not None:
+                return "OK"
+            t = b.rpc_struct(gid)
+            if t is None:
+                raise RpcError(1, "Could not remove download result of GID#%s" % gid)
+            if t.get("status") not in (ST_COMPLETE, ST_ERROR):
+                raise RpcError(1, "Could not remove download result of GID#%s（任务未结束）" % gid)
+            b.rpc_remove(gid)
             return "OK"
 
         if method == "sniffdl.theme":
@@ -936,7 +995,7 @@ class RpcServer:
             return b.rpc_list_models(*(params or []))
 
         if method == "system.listMethods":
-            return ["aria2.addUri", "aria2.addTorrent", "aria2.addMetalink", "aria2.forcePause",
+            lst = ["aria2.addUri", "aria2.addTorrent", "aria2.addMetalink", "aria2.forcePause",
                     "aria2.changeOption", "aria2.changeGlobalOption", "aria2.getGlobalOption",
                     "aria2.getGlobalStat", "aria2.getVersion", "aria2.getSessionInfo",
                     "aria2.removeDownloadResult", "system.listMethods", "aria2.remove", "aria2.forceRemove",
@@ -965,19 +1024,38 @@ class RpcServer:
                     "sniffdl.importCookie", "sniffdl.components", "sniffdl.checkUpdates",
                     "sniffdl.updateOne", "sniffdl.clipHint", "sniffdl.clipTake",
                     "sniffdl.clipDismiss", "sniffdl.testGateway", "sniffdl.listModels",
-                    "system.listMethods", "system.multicall"] + (
-                        __import__("core.api", fromlist=["methods"]).methods() if hasattr(b, "rpc_ext") else [])
+                    "system.listMethods", "system.multicall"]
+            if hasattr(b, "rpc_ext"):
+                lst = lst + list(__import__("core.api", fromlist=["methods"]).methods())
+            return list(dict.fromkeys(lst))         # aria2 的清单无重复
 
         if method == "system.multicall":
-            calls = params[0] if params else []
+            calls = params[0] if params else None
+            if not isinstance(calls, list):
+                raise RpcError(-32602, "The parameter at 0 has wrong type.（system.multicall 需要数组）")
             out = []
             for c in calls:
-                m = c.get("methodName"); p = c.get("params") or []
                 try:
-                    p = self._check_token(list(p))       # 每个子调用各自带 token（aria2 规范）
+                    if not isinstance(c, dict):
+                        raise RpcError(1, "system.multicall expected struct.")
+                    m = c.get("methodName")
+                    if not isinstance(m, str) or not m:
+                        raise RpcError(1, "Missing methodName.")
+                    if m == "system.multicall":
+                        raise RpcError(1, "Recursive system.multicall forbidden.")
+                    p = c.get("params")
+                    p = [] if p is None else p
+                    if not isinstance(p, list):
+                        raise RpcError(1, "params must be list.")
+                    if m not in NO_TOKEN_METHODS:
+                        p = self._check_token(list(p))   # 每个子调用各自带 token（aria2 规范）
+                    elif p and isinstance(p[0], str) and p[0].startswith("token:"):
+                        p = p[1:]
                     out.append([self._dispatch(m, p)])
                 except RpcError as e:
                     out.append({"code": e.code, "message": e.message})
+                except Exception as e:                   # 单个子调用出错不拖垮整批
+                    out.append({"code": 1, "message": str(e)[:200]})
             return out
 
         ext = getattr(b, "rpc_ext", None)

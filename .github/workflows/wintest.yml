@@ -142,6 +142,11 @@ jobs:
           ARIA2C: ${{ env.SNIFFDL_ARIA2C }}
         run: python wintest/run.py speed_e2e python v3/tests/speed_e2e.py --out "$env:WINTEST_OUT\speed_e2e.json"
 
+      - name: 7f wintest_list (清单/对账/workflow 一致)
+        continue-on-error: true
+        working-directory: v3
+        run: python ../wintest/run.py wintest_list python tests/wintest_list_test.py
+
       - name: 8 edit video
         if: always()
         continue-on-error: true

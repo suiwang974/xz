@@ -82,6 +82,41 @@ def main():
             # 浏览器取消下载后，Playwright 的 UUID 名临时产物清理有延迟/可能残留 0 字节：只要没有 export.zip 本名、也没有落下完整内容即算「浏览器没自己存」
             _t_clean = wait(lambda: not any(n.startswith("export") or sz >= len(payload("abc 123&x")) for n, sz in _left()), 8)
             check("浏览器自己没存 export.zip（无本名文件、无完整内容残留）", bool(_t_clean), _left())
+            # ===== 计划11（11-15 rn）：POST 接管的异常路径（未注册 Native Messaging，拉起必失败）=====
+            js_dl = "chrome.downloads.search({}).then(a => a.map(d => ({id: d.id, u: d.finalUrl || d.url, s: d.state, f: d.filename, e: d.error || ''})))"
+            want = payload("abc 123&x")
+            def bfile_ok(after_id):
+                for x in sw.evaluate(js_dl):
+                    if x["id"] > after_id and x["s"] == "complete" and x["f"] and os.path.isfile(x["f"]):
+                        if open(x["f"], "rb").read() == want:
+                            return x
+                return None
+            last_id = max([x["id"] for x in sw.evaluate(js_dl)] or [0])
+            # a) 内核中途退出：规则缓存仍是在线 → 已取消浏览器下载并交内核 → 交内核失败、拉起失败 → 按 POST 交回浏览器
+            check("异常路径前内核在线", sw.evaluate("getRules(true).then(r => (self.__keepRules = r).mode)") == "v3")
+            try: rpc(cport, "sniffdl.core.shutdown")
+            except Exception: pass
+            wait(lambda: core.poll() is not None, 10)
+            del SEEN[:]
+            pg.goto(base + "/form.html"); time.sleep(1.0)
+            sw.evaluate("() => { launchFailAt = 0; rulesCache = Object.assign({}, self.__keepRules, { t: Date.now() + 60000 }); bypassUrls.clear(); return chrome.storage.session.clear(); }")
+            pg.click("#go")
+            xa = wait(lambda: bfile_ok(last_id), 25)
+            check("内核中途退出：POST 下载交回浏览器且内容=服务器原文", bool(xa), sw.evaluate(js_dl)[-3:])
+            check("交回浏览器重下仍用 POST（无 GET、无 400 空体）", SEEN and all(x[0] == "POST" for x in SEEN) and
+                  all(urllib.parse.parse_qs(x[3]).get("token") == ["abc 123&x"] for x in SEEN), SEEN)
+            dec = wait(lambda: (lambda d: d if any("中途离线" in (w or "") for w in d) else None)(sw.evaluate("self.__sdlLastDecision.map(d => d.why)")), 10) or sw.evaluate("self.__sdlLastDecision.map(d => d.why)")
+            check("判定记「内核中途离线，已交回浏览器重下」", any("中途离线" in (w or "") for w in dec), dec[-4:])
+            # b) 一开始就离线：没注册 native host → 拉起失败 → 不取消浏览器下载，浏览器自己按原 POST 下完
+            last_id = max([x["id"] for x in sw.evaluate(js_dl)] or [0])
+            sw.evaluate("() => { launchFailAt = 0; rulesCache.t = 0; self.__sdlLaunchLog = []; bypassUrls.clear(); return chrome.storage.session.clear(); }")
+            del SEEN[:]
+            pg.goto(base + "/form.html"); time.sleep(1.0); pg.click("#go")
+            xb = wait(lambda: bfile_ok(last_id), 25)
+            check("内核离线 + 无 native host：浏览器自己把 POST 下载下完（不吞）", bool(xb), sw.evaluate(js_dl)[-3:])
+            lg = sw.evaluate("self.__sdlLaunchLog")
+            check("内核离线时接管路径尝试过自动拉起并记录失败原因", any(x.get("ok") is False and x.get("error") for x in lg), lg)
+            check("离线放行时服务器只收到 1 次 POST（浏览器原请求恢复，没有重复提交表单）", len([x for x in SEEN if x[0] == "POST"]) == 1, SEEN)
             print("SWLOG", sw.evaluate("self.__l"))
             ctx.close()
     finally:

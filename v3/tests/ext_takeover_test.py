@@ -363,7 +363,23 @@ def main():
 
             dead = free_port()
             sw.evaluate("(port) => chrome.storage.local.set({ port })", dead)
+            time.sleep(5.2)          # 让 S10 Alt 点击的 5 秒放行窗口过期，S12 真走接管判定而不是 Alt 放行
+            sw.evaluate("() => { launchFailAt = 0; self.__sdlLaunchLog = []; bypassUrls.clear(); return chrome.storage.session.clear(); }")
             expect_pass("s12", "内核离线 → 放行给浏览器（302 无后缀链接走兜底路径也不吞）")
+            # 计划11（11-15 rn）：接管路径离线先尝试经 Native Messaging 拉起（本测试未注册 host → 必失败）再放行
+            lg = sw.evaluate("self.__sdlLaunchLog")
+            check("S12 接管路径离线时先尝试自动拉起，记录失败原因", any(x.get("ok") is False and x.get("error") for x in lg), lg)
+            dec = [d.get("why") or "" for d in sw.evaluate("self.__sdlLastDecision")]
+            check("S12 判定注明「自动拉起失败」后才放行", any("自动拉起失败" in w for w in dec), dec[-3:])
+            n0 = len(sw.evaluate("self.__sdlLaunchLog"))
+            m = sw.evaluate("ensureRules(true).then(r => r.mode)")
+            lg = sw.evaluate("self.__sdlLaunchLog")
+            check("拉起失败后 60 秒冷却：再次离线不重复拉起", m == "offline" and lg[n0:] and lg[-1].get("skip") == "cooldown", lg)
+            sw.evaluate("() => { launchFailAt = 0; return chrome.storage.local.set({ autoLaunch: false }); }")
+            m = sw.evaluate("ensureRules(true).then(r => r.mode)")
+            lg = sw.evaluate("self.__sdlLaunchLog")
+            check("扩展设置关掉自动拉起：离线直接放行、不调 native host", m == "offline" and lg[-1].get("skip") == "autoLaunch=off", lg)
+            sw.evaluate("() => chrome.storage.local.set({ autoLaunch: true })")
             sw.evaluate("(port) => chrome.storage.local.set({ port })", cport)
             sw.evaluate("getRules(true)")
 

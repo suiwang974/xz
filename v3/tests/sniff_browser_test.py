@@ -368,7 +368,7 @@ def main():
                 wait(lambda: pg.inner_text("#st").startswith("done"), 20)
             time.sleep(1.0)
             st = state()
-            json.dump(st, open(os.path.join(T, "state.json"), "w"), ensure_ascii=False, indent=1)
+            json.dump(st, open(os.path.join(T, "state.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
             pages = [g["page"] for g in st["groups"]]
             check("3 按页面分组：7 个页面各一组", len(pages) == 7 and all(any(p.startswith(BASE[0] + x) for p in pages) for x in PAGES), pages)
 
