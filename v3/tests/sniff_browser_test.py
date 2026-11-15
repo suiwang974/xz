@@ -10,6 +10,9 @@
   /p/mse.html     JS 逐个 fetch 8 个 .ts 分段拼成 blob 给 <video>（无清单；要 Cookie + Referer），重复拉 1 片
   /p/post.html    表单 POST /dl/export → 附件（GET → 405，请求体不对 → 400）
   /p/redir.html   点链接 /go/7（要 Cookie）→ 302 → /files/real_7.bin?sig=…（附件）
+HTTPS 复测（计划 8）：加 --https → 同一批页面改由本机自签证书 TLS 服务器提供（Cookie 带 Secure），
+  先验「不在测试模式」时自签证书页面被拒（只带参数不带环境变量也不行），再以测试模式（SNIFFDL_SNIFF_TEST=1 + --test-insecure-localhost，
+  仅放行 127.x/localhost）跑全套，内核下完 sha256 全对；截图名带 _https。断言名前缀 [https]。
 验证：面板分组/分类/去重/折叠；单条「用 SniffDL 下载」+「全部下载」经内核 RPC 推送；内核下完 sha256 全对；
       推送后内核的请求 0 次被拒；深浅色两张截图（docs/host_shots/sniff_browser_dark.png / _light.png）。
 """
@@ -23,18 +26,26 @@ import subprocess
 import sys
 import threading
 import time
+import ssl
 import urllib.parse
 
-os.environ.setdefault("SDL_E2E_DATA", "/tmp/sdlv3_sniffbr")
+TLS = "--https" in sys.argv
+os.environ.setdefault("SDL_E2E_DATA", "/tmp/sdlv3_sniffbr_tls" if TLS else "/tmp/sdlv3_sniffbr")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import core_e2e as E   # noqa: E402
-from core_e2e import check, wait  # noqa: E402
+from core_e2e import wait  # noqa: E402
+
+PFX = "[https] " if TLS else ""
+
+
+def check(name, ok, detail=""):
+    return E.check(PFX + name, ok, detail)
 
 V3 = E.HERE
 APP = os.path.join(V3, "sniff_browser")
 SHOTS = os.path.join(V3, "docs", "host_shots")
 ELECTRON = os.environ.get("SNIFFDL_ELECTRON") or "electron"
-CDP = 9341
+CDP = 9342 if TLS else 9341
 T = os.path.join(E.DATA, "eltmp")
 
 R = random.Random(17)
@@ -173,7 +184,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
         if p in PAGES:
             body, ck = PAGES[p]
-            return send(200, body, "text/html; charset=utf-8", {"Set-Cookie": ck + "; Path=/"} if ck else None)
+            return send(200, body, "text/html; charset=utf-8",
+                        {"Set-Cookie": ck + "; Path=/" + ("; Secure; SameSite=Lax" if TLS else "")} if ck else None)
         if p == "/media/cookie_video.mp4":
             return send(200, VIDEO, "video/mp4") if CK_VIDEO in self._ck() else send(403, b"need cookie", "text/plain")
         if p.startswith("/hls/"):
@@ -269,14 +281,87 @@ def private_display():
     return d
 
 
-def launch(theme):
+def launch(theme, cdp=None, ud="ud", insecure_arg=TLS, test_env=TLS):
     env = dict(os.environ)
     env.pop("ELECTRON_RUN_AS_NODE", None)
-    args = [ELECTRON, APP, "--no-sandbox", "--remote-debugging-port=%d" % CDP, "--user-data", os.path.join(T, "ud"),
+    env.pop("SNIFFDL_SNIFF_TEST", None)
+    for k in ("NO_PROXY", "no_proxy"):   # 沙箱有出网代理：映射到本机的假域名别走代理
+        env[k] = ",".join(x for x in (env.get(k), "sniff-fake.test", "127.0.0.1", "localhost") if x)
+    if test_env:
+        env["SNIFFDL_SNIFF_TEST"] = "1"
+    args = [ELECTRON, APP, "--no-sandbox", "--remote-debugging-port=%d" % (cdp or CDP), "--user-data", os.path.join(T, ud),
             "--runtime", os.path.join(E.DATA, "runtime.json"), "--outdir", E.OUT, "--theme", theme,
             "--partition", "sniffbr-test"]
-    return subprocess.Popen(args, cwd=V3, env=env, stdout=open(os.path.join(T, "electron.out"), "w"),
+    if insecure_arg:
+        args.append("--test-insecure-localhost")
+    if TLS:   # 非本机域名映射到本机：验证测试模式也只放行 127.x/localhost
+        args.append("--host-resolver-rules=MAP sniff-fake.test 127.0.0.1")
+    return subprocess.Popen(args, cwd=V3, env=env, stdout=open(os.path.join(T, "electron_%s.out" % ud), "w"),
                             stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def kill_el(el):
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(el.pid)], capture_output=True)
+        else:
+            os.killpg(el.pid, 15)
+    except Exception:
+        pass
+    try:
+        el.wait(10)
+    except Exception:
+        pass
+
+
+def make_cert(d):
+    """本机自签证书（CN/SAN = 127.0.0.1、localhost），只给本测试的 TLS 服务器用。"""
+    crt, key = os.path.join(d, "selfsigned.crt"), os.path.join(d, "selfsigned.key")
+    subprocess.run([_openssl(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "2",
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"],
+                   check=True, capture_output=True)
+    return crt, key
+
+
+def poll_js(pg, expr, timeout):
+    """代替 wait_for_function：界面页 CSP 不许 eval，Playwright 的字符串谓词偶发被拒；evaluate 走 CDP 不受 CSP 限制。"""
+    return wait(lambda: pg.evaluate(expr), timeout, 0.2)
+
+
+def tls_refuse_check(sync_playwright):
+    """非测试模式（只带 --test-insecure-localhost、不带 SNIFFDL_SNIFF_TEST=1）：自签证书页面必须打不开、什么都不记。"""
+    el = launch("dark", cdp=CDP + 3, ud="ud_noflag", insecure_arg=True, test_env=False)
+    try:
+        with sync_playwright() as pw:
+            br = wait(lambda: pw.chromium.connect_over_cdp("http://127.0.0.1:%d" % (CDP + 3)), 40, 0.5)
+            ui = br and wait(lambda: next((pg for c in br.contexts for pg in c.pages
+                                           if "sniff_browser/ui/index.html" in pg.evaluate("location.href")), None), 30)
+            if not check("H0 非测试模式窗口起来", ui):
+                return
+            poll_js(ui, "window.__sdlSniffReady === true", 20)
+            st = ui.evaluate("window.sb.state()")
+            check("H1 只带参数不带环境变量 → 不进测试模式（insecureLocal=false）", st.get("insecureLocal") is False, st.get("insecureLocal"))
+            n0 = len(LOG)
+            ui.fill("#addr", BASE[0] + "/p/cookie.html")
+            ui.press("#addr", "Enter")
+            msg = wait(lambda: (lambda t: t if "打不开" in t else None)(ui.inner_text("#toast")), 15)
+            time.sleep(0.3)
+            ui.screenshot(path=os.path.join(SHOTS, "sniff_browser_cert_refused.png"))
+            tw = ui.evaluate("(() => { const t = document.getElementById('toast'); const r = t.getBoundingClientRect();"
+                             " return {sw: t.scrollWidth, cw: t.clientWidth, right: r.right, vw: innerWidth}; })()")
+            check("H2b 证书提示整句显示（不溢出、不出窗口），截图 sniff_browser_cert_refused.png",
+                  tw["sw"] <= tw["cw"] + 1 and tw["right"] <= tw["vw"], tw)
+            time.sleep(0.7)
+            st = ui.evaluate("window.sb.state()")
+            check("H2 自签证书页面被拒：提示「打不开…证书错误」，面板 0 组，服务器没收到 HTTP 请求",
+                  msg and "证书不受信任" in msg and "CERT" in msg and not st["groups"] and len(LOG) == n0,
+                  {"toast": msg, "groups": len(st["groups"]), "reqs": LOG[n0:][:3]})
+            try:
+                br.close()
+            except Exception:
+                pass
+    finally:
+        kill_el(el)
 
 
 def sha(b):
@@ -289,8 +374,13 @@ def main():
     os.makedirs(T, exist_ok=True)
     os.makedirs(SHOTS, exist_ok=True)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    if TLS:
+        crt, key = make_cert(T)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    BASE[0] = "http://127.0.0.1:%d" % srv.server_address[1]
+    BASE[0] = "%s://127.0.0.1:%d" % ("https" if TLS else "http", srv.server_address[1])
     E.PORT[0] = E.free_port()
     env = dict(os.environ, SNIFFDL_DRYRUN_OS="1", NO_PROXY="127.0.0.1,localhost,::1")
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "DISPLAY"):
@@ -307,8 +397,10 @@ def main():
         E.setv(outdir=E.OUT, clip_watch=False, notify=False, conflict="重命名", retry_count=0, max_concurrent=6,
                speed_limit_kbps=0, hls_native=True, sidecar_m3u8=False)
         private_display()
-        el = launch("dark")
         from playwright.sync_api import sync_playwright
+        if TLS:
+            tls_refuse_check(sync_playwright)
+        el = launch("dark")
         with sync_playwright() as pw:
             br = wait(lambda: pw.chromium.connect_over_cdp("http://127.0.0.1:%d" % CDP), 40, 0.5)
             if not check("1 嗅探浏览器窗口起来（CDP 连上）", br):
@@ -328,7 +420,7 @@ def main():
             ui = wait(lambda: find("sniff_browser/ui/index.html"), 30)
             errs = []
             ui.on("pageerror", lambda e: errs.append(str(e)))
-            ui.wait_for_function("window.__sdlSniffReady === true", timeout=20000)
+            poll_js(ui, "window.__sdlSniffReady === true", 20)
             conn = wait(lambda: "内核已连接" in ui.inner_text("#conn") and ui.inner_text("#conn"), 15)
             check("2 界面中文 + 读 runtime.json 连上内核（状态：%s）" % conn,
                   bool(conn) and "嗅探到的资源" in ui.inner_text("#panel") and ui.title().endswith("SniffDL 嗅探浏览器"), conn)
@@ -350,6 +442,15 @@ def main():
                     print("  (找不到页面视图 %s；现有：%s)" % (path, [pg.url for c in br.contexts for pg in c.pages]), flush=True)
                 return r
 
+            if TLS:
+                n0 = len(LOG)
+                ui.evaluate("document.getElementById('toast').textContent = ''")
+                ui.fill("#addr", BASE[0].replace("127.0.0.1", "sniff-fake.test") + "/p/cookie.html")
+                ui.press("#addr", "Enter")
+                msg = wait(lambda: (lambda t: t if "打不开" in t else None)(ui.inner_text("#toast")), 15)
+                time.sleep(0.5)
+                check("H5 测试模式也只放行本机：解析到 127.0.0.1 的非本机域名（sniff-fake.test）自签证书仍被拒",
+                      msg and "CERT" in msg and not state()["groups"] and len(LOG) == n0, {"toast": msg, "reqs": LOG[n0:][:3]})
             # 打开五个页面
             open_page("/p/cookie.html")
             wait(lambda: group("/p/cookie.html"), 15)
@@ -407,6 +508,9 @@ def main():
             it = g["items"][0] if len(g["items"]) == 1 else {}
             check("8d DASH：1 条 mpd，init.mp4 + 4 个 $Number$ 分段按模板折叠（init 不被当成独立视频）",
                   it.get("kind") == "mpd" and it.get("segs") == 5, [(x["kind"], x["name"], x["segs"]) for x in g["items"]])
+            if TLS:
+                check("H3 测试模式开着（insecureLocal=true），7 组页面全是 https://127.0.0.1", st.get("insecureLocal") is True
+                      and pages and all(p.startswith("https://127.0.0.1:") for p in pages), pages)
             check("8b Cookie/Authorization 头在界面里被打码（不明文回界面）",
                   "v-" not in json.dumps([x.get("reqHeaders") for gg in st["groups"] for x in gg["items"]]), "")
 
@@ -435,7 +539,7 @@ def main():
                 return out
             ui.evaluate("document.querySelector('[data-kind=m3u8] .dt') && document.querySelector('[data-kind=m3u8] .dt').click()")
             time.sleep(0.6)
-            p1 = shot("sniff_browser_dark.png")
+            p1 = shot("sniff_browser%s_dark.png" % ("_https" if TLS else ""))
 
             # 推送：先单条（真点按钮），再「全部下载」
             LOG_MARK = len(LOG)
@@ -479,10 +583,13 @@ def main():
                   and any(x[0] == "/media/cookie_video.mp4" for x in core_reqs) and any(x[0] == "/dl/export" and x[2] == "POST" for x in core_reqs),
                   [x for x in core_reqs if x[1] >= 400][:8])
 
+            if TLS:
+                vid = [x for x in core_reqs if x[0] == "/media/cookie_video.mp4"]
+                check("H4 内核经 TLS 拉 Secure Cookie 保护的视频：全部 200/206", vid and all(x[1] in (200, 206) for x in vid), vid[:4])
             ui.click("#themeBtn")
             wait(lambda: ui.evaluate("document.body.classList.contains('light')"), 5)
             time.sleep(0.8)
-            p2 = shot("sniff_browser_light.png")
+            p2 = shot("sniff_browser%s_light.png" % ("_https" if TLS else ""))
             check("14 深浅色截图各一张（%s / %s）" % (os.path.basename(p1), os.path.basename(p2)),
                   os.path.getsize(p1) > 30000 and os.path.getsize(p2) > 30000)
             check("15 界面无 JS 报错", not errs, errs)

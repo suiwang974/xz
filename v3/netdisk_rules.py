@@ -435,8 +435,8 @@ def explain_failure(url, status=None, headers=None, raw="", now=None):
     tip = (" ｜" + prof["tips"]) if prof and prof.get("tips") else ""
     if status is None:
         status = http_status_from_error(raw)
-    if ex["expired"]:
-        return ("链接已过期（签名到期 %s），请回网盘页面重新点下载 / 让脚本重新解析后再推送（HTTP %s）"
+    if ex["expired"] or (status == 403 and ex.get("left") is not None and ex["left"] < 0):
+        return ("链接已过期（签名到期 %s），请回网盘页面重新点下载 / 让脚本重新解析后再推送，或点「刷新地址」粘贴新链接续传（HTTP %s）"
                 % (fmt_ts(ex["expire_ts"]), status or "-"))
     if status == 412:
         if not ck:

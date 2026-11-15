@@ -23,7 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 CFG = {"ua": "quark-cloud-drive", "cookie": "__pus=OK", "size": 8 * 1024 * 1024,
-       "conn_kbps": 0, "slow_every": 0, "slow_kbps": 32}
+       "conn_kbps": 0, "slow_every": 0, "slow_kbps": 32, "referer": ""}
+# referer 非空：请求的 Referer 必须含该串，否则 403（防盗链，计划12）
 # slow_every=N>0：每第 N 条数据连接被"拖后腿"成 slow_kbps（模拟 CDN 个别节点慢，测分段调度/尾段拖延）   # conn_kbps>0：每条连接限速（模拟网盘/CDN 单连接限速，测多连接收益）
 STAT = {"reqs": [], "max_conc": 0, "conc": 0, "bytes": 0}
 LOCK = threading.Lock()
@@ -92,10 +93,12 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r"^(\d{10})-", ak)
         if CFG["cookie"] not in ck:
             return self._deny(412, "Precondition Failed (no login cookie)", rec)
-        if m and int(m.group(1)) < time.time():
+        if m and int(m.group(1)) + CFG.get("auth_ttl", 0) < time.time():     # auth_ttl：阿里 CDN A 型（时间戳+有效时长）
             return self._deny(403, "Forbidden (expired)", rec)
         if CFG["ua"] and CFG["ua"] not in ua:
             return self._deny(403, "Forbidden (ua mismatch)", rec)
+        if CFG.get("referer") and CFG["referer"] not in rec["referer"]:
+            return self._deny(403, "Forbidden (referer mismatch)", rec)     # 防盗链：Referer 不是网盘页
         with LOCK:
             STAT["nreq_data"] = STAT.get("nreq_data", 0) + 1
             flaky = STAT["nreq_data"] <= CFG.get("fail_first", 0)

@@ -63,6 +63,11 @@ def main():
                 pg.wait_for_selector("#btnOpenDir", state="visible")
                 check("%s T2 展开后有 5 类工具（目录/日志/试听/自检/登录）" % scheme,
                       all(pg.is_visible(s) for s in ("#btnOpenDir", "#btnOpenLog", "#btnChime", "#btnSelftest", "#btnCkLogin")))
+                sbtn = pg.evaluate("(() => { const b = document.querySelector('#btnSniffBrowser'); const r = b.closest('.set');"
+                                   " return {dis: b.disabled, txt: b.textContent, note: r.querySelector('small').textContent,"
+                                   " over: b.scrollWidth > b.clientWidth + 1, first: r === r.parentElement.firstElementChild}; })()")
+                check("%s T2b 网页界面（无桌面宿主）：「打开嗅探浏览器」排第一、禁用并说明只在桌面版可用、文字不截断" % scheme,
+                      sbtn["dis"] and sbtn["first"] and "打开嗅探浏览器" in sbtn["txt"] and "桌面版" in sbtn["note"] and not sbtn["over"], sbtn)
                 n0 = len(rpc(cport, "sniffdl.debug.osActions", 50))
                 pg.click("#btnOpenDir")
                 ok = wait(lambda: len(rpc(cport, "sniffdl.debug.osActions", 50)) > n0, 5)
@@ -100,6 +105,7 @@ def main():
                 check("%s T10 搜索时工具卡随无匹配项隐藏" % scheme, pg.evaluate("document.querySelector('#toolsCard').classList.contains('hidden')"))
                 pg.fill("#setSearch", "")
                 pg.wait_for_timeout(300)
+                pg.evaluate("document.querySelectorAll('.toasts .toast').forEach(e => e.remove())")   # 前面几步的提示会盖住卡片右下角
                 pg.evaluate("document.querySelector('#toolsCard').scrollIntoView()")
                 pg.screenshot(path=os.path.join(P.SHOTS, "settings_tools_%s.png" % scheme))
                 ctx.close()

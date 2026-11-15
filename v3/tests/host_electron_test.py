@@ -4,6 +4,8 @@
     source /workspace/work/env/v3env.sh && sh tests/host_xvfb.sh && python3 tests/host_electron_test.py
 检查：Electron 启动 → 内核握手(runtime.json/ping) → 主窗加载界面(__sdlReady, 1320×860, 最小 980×640) → 截图
      → 界面经 sniffdlHost 连上、粘贴本地 http 链接下载（aria2c 被拉起）→ 桌宠窗出现(desk.html, 模型就绪)
+     → 嗅探浏览器入口（计划 2）：托盘菜单「打开嗅探浏览器」真点击（主进程检查器里调 MenuItem.click）→ 窗口出现并连上本内核
+       → 关窗即退 → 设置页「工具与诊断」按钮（sniffdlHost.openSniffBrowser）真点击 → 再次出现；深浅色入口截图
      → 二次启动不起第二个实例 → kill -9 内核 → 自动重启一次（新 pid、界面重连）→ sniffdlHost.quit()
      → Electron / 内核 / aria2c 全部退出。退出码 0 = 全过。
 """
@@ -21,11 +23,14 @@ import urllib.request
 
 V3 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(V3, "pet_electron", "app")
-T = "/tmp/sdlhost"
+T = os.environ.get("SDLHOST_T", "/tmp/sdlhost")          # 多个会话同时跑时各用各的目录/端口
 SHOTS = os.path.join(V3, "docs", "host_shots")
 ELECTRON = os.environ.get("SNIFFDL_ELECTRON") or "electron"
 ARIA2C = os.environ.get("SNIFFDL_ARIA2C") or "/workspace/work/sdl/speed/tools/aria2c"
-CDP = 9333
+CDP = int(os.environ.get("SDLHOST_CDP", "9333"))
+INSPECT = CDP + 20               # 宿主主进程检查器（托盘菜单只能在主进程里点）
+SB_CDP = CDP + 10                # 宿主拉起的嗅探浏览器的 CDP 端口（经 SNIFFDL_SNIFF_ARGS 传入）
+SB_UD = os.path.join(T, "sbud")
 RES = []
 CORE_PAT = "ui_smoke_core.py --runtime " + T
 
@@ -98,6 +103,20 @@ def pids(pattern):
     return [int(x) for x in out if int(x) != os.getpid()]
 
 
+def ours_aria2c(core_pids):
+    """只认本测试内核拉起的 aria2c（父进程是本测试的内核，或命令行带本测试目录）：别的会话同时在跑的 aria2c 不算。"""
+    out = []
+    for x in pids("aria2c"):
+        try:
+            cmd = open("/proc/%d/cmdline" % x).read().replace("\0", " ")
+            ppid = int(open("/proc/%d/stat" % x).read().split(")")[-1].split()[1])
+        except Exception:
+            continue
+        if ppid in core_pids or T in cmd or any("--stop-with-process=%d" % c in cmd for c in core_pids):
+            out.append(x)
+    return out
+
+
 def read_rt():
     try:
         return json.load(open(os.path.join(T, "runtime.json")))
@@ -120,16 +139,128 @@ def wait(fn, timeout, step=0.25):
 
 def launch(extra=()):
     env = dict(os.environ)
-    env["SNIFFDL_CORE_CMD"] = json.dumps([sys.executable, os.path.join(V3, "tests", "ui_smoke_core.py")])
+    env["SNIFFDL_CORE_CMD"] = os.environ.get("SDLHOST_CORE_CMD") or json.dumps([sys.executable, os.path.join(V3, "tests", "ui_smoke_core.py")])
     env["SNIFFDL_ARIA2C"] = ARIA2C
     env["PATH"] = os.path.dirname(ARIA2C) + os.pathsep + env.get("PATH", "")
     env["HOME"] = os.path.join(T, "home")
-    args = [ELECTRON, APP, "--no-sandbox", "--remote-debugging-port=%d" % CDP,
+    env["SNIFFDL_SNIFF_ARGS"] = json.dumps(["--user-data", SB_UD, "--remote-debugging-port=%d" % SB_CDP,
+                                            "--partition", "sbtest", "--theme", "light"])
+    args = [ELECTRON, APP, "--no-sandbox", "--remote-debugging-port=%d" % CDP, "--inspect=%d" % (INSPECT + any(str(x).startswith("--remote-debugging-port") for x in extra)),
             "--user-data", os.path.join(T, "ud"), "--runtime", os.path.join(T, "runtime.json"),
             "--data-dir", os.path.join(T, "data"), "--state", os.path.join(T, "pet", "pet_state.json"),
             "--port", str(free_port())] + list(extra)
     return subprocess.Popen(args, cwd=V3, env=env, stdout=open(os.path.join(T, "electron%d.out" % len(RES)), "w"),
                             stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def main_eval(expr, port=None):
+    """在宿主主进程（Node 检查器）里求值：托盘菜单项 MenuItem.click() 就是真点击走的那条路径。"""
+    from websockets.sync.client import connect
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    lst = json.loads(op.open("http://127.0.0.1:%d/json/list" % (port or INSPECT), timeout=3).read().decode())
+    with connect(lst[0]["webSocketDebuggerUrl"], open_timeout=5, max_size=None) as ws:
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                            "params": {"expression": expr, "returnByValue": True, "awaitPromise": True}}))
+        while True:
+            m = json.loads(ws.recv(timeout=10))
+            if m.get("id") == 1:
+                r = m.get("result", {})
+                if r.get("exceptionDetails"):
+                    raise RuntimeError(str(r["exceptionDetails"])[:300])
+                return r.get("result", {}).get("value")
+
+
+def sb_pids():
+    return pids(SB_UD)
+
+
+def sniff_window(p, timeout=30):
+    """连宿主拉起的嗅探浏览器（CDP），返回 (browser, 界面页)。"""
+    br = wait(lambda: p.chromium.connect_over_cdp("http://127.0.0.1:%d" % SB_CDP), timeout, 0.5)
+    if not br:
+        return None, None
+    pg = wait(lambda: next((x for c in br.contexts for x in c.pages
+                            if "sniff_browser/ui/index.html" in x.evaluate("location.href")), None), timeout)
+    if pg:
+        wait(lambda: pg.evaluate("window.__sdlSniffReady === true"), 20, 0.2)
+    return br, pg
+
+
+def check_sniff_entry(p, ui, info, log):
+    """计划 2：托盘 + 设置页两个入口都真点击，嗅探浏览器窗口出现且连上本宿主的内核。"""
+    keys = ui.evaluate("Object.keys(window.sniffdlHost)")
+    ok("S1 sniffdlHost.openSniffBrowser 已暴露", "openSniffBrowser" in keys, keys)
+    labels = wait(lambda: main_eval("globalThis.__sdlTrayMenu && __sdlTrayMenu.items.map(i => i.label)"), 15) or []
+    ok("S2 托盘菜单有「打开嗅探浏览器」（在「从剪贴板导入」之后）", "打开嗅探浏览器" in labels
+       and labels.index("打开嗅探浏览器") == labels.index("从剪贴板导入") + 1, labels)
+    main_eval("__sdlTrayMenu.items.find(i => i.label === '打开嗅探浏览器').click()")
+    sp = wait(sb_pids, 15)
+    cmd = ""
+    if sp:
+        try:
+            cmd = open("/proc/%d/cmdline" % min(sp)).read().replace("\0", " ")
+        except Exception:
+            pass
+    ok("S3 托盘点击 → 嗅探浏览器进程起来（宿主同一个 Electron + sniff_browser 目录 + --runtime 本内核）",
+       sp and os.path.join(V3, "sniff_browser") in cmd and os.path.join(T, "runtime.json") in cmd, cmd[:300])
+    ok("S4 宿主日志记了 sniff browser spawn", "sniff browser spawn pid=" in open(log, encoding="utf-8").read())
+    br, sb = sniff_window(p)
+    ok("S5 嗅探浏览器窗口出现（界面 __sdlSniffReady）", sb, br and [x.url for c in br.contexts for x in c.pages])
+    if not sb:
+        return
+    conn = wait(lambda: (lambda t: t if "内核已连接" in t else None)(sb.inner_text("#conn")), 15)
+    ok("S6 嗅探浏览器连上本宿主的内核（:%d）" % info["port"], conn and str(info["port"]) in conn, conn)
+    st = sb.evaluate("window.sb.state()")
+    b = st.get("bounds") or {}
+    ok("S7 窗口内容区 ≥ 960×600、标题含「SniffDL 嗅探浏览器」", b.get("width", 0) >= 960 and b.get("height", 0) >= 600
+       and "SniffDL 嗅探浏览器" in sb.title(), (b, sb.title()))
+    try:
+        sb.evaluate("window.close()")
+    except Exception:
+        pass
+    ok("S8 关嗅探浏览器窗口 → 其进程退出（不影响宿主）", wait(lambda: not sb_pids(), 15) and wait(lambda: rpc(info, "sniffdl.ping").get("result"), 5),
+       sb_pids())
+    try:
+        br.close()
+    except Exception:
+        pass
+    # 设置页入口
+    ui.click("[data-nav=settings]")
+    ui.wait_for_selector("#toolsCard", state="attached", timeout=10000)
+    ui.evaluate("document.querySelector('#toolsCard').open = true")
+    ui.wait_for_selector("#btnSniffBrowser", state="visible", timeout=5000)
+    ok("S9 设置页「工具与诊断」里有「打开嗅探浏览器」按钮且可用（Electron 宿主）",
+       ui.is_enabled("#btnSniffBrowser") and "打开嗅探浏览器" in ui.inner_text("#btnSniffBrowser"))
+    shots = []
+    for theme, tag in (("浅色", "light"), ("深色", "dark")):
+        rpc(info, "sniffdl.settings.set", {"ui_theme": theme})
+        wait(lambda: ui.evaluate("document.documentElement.dataset.theme") == tag, 10)
+        ui.evaluate("document.querySelectorAll('.toasts .toast').forEach(e => e.remove())")   # 下载完成提示会盖住卡片右下角
+        ui.evaluate("document.querySelector('#toolsCard').scrollIntoView({block: 'start'})")
+        time.sleep(0.8)
+        fp = os.path.join(SHOTS, "settings_sniff_entry_%s.png" % tag)
+        ui.screenshot(path=fp)
+        shots.append(fp)
+        tw = ui.evaluate("(() => { const b = document.querySelector('#btnSniffBrowser'); return [b.scrollWidth, b.clientWidth, b.getBoundingClientRect().height]; })()")
+        ok("S10 %s 设置页入口截图 + 按钮文字不截断（scrollWidth ≤ clientWidth，单行高度）" % theme,
+           os.path.getsize(fp) > 20000 and tw[0] <= tw[1] + 1 and tw[2] < 48, tw)
+    rpc(info, "sniffdl.settings.set", {"ui_theme": "跟随系统"})
+    ui.click("#btnSniffBrowser")
+    toast = wait(lambda: (lambda t: t if "已打开嗅探浏览器" in t else None)(ui.inner_text("body")), 10)
+    ok("S11 点设置页按钮 → 提示「已打开嗅探浏览器」", toast)
+    ok("S12 设置页按钮 → 嗅探浏览器进程再次起来", wait(sb_pids, 15), sb_pids())
+    br, sb = sniff_window(p)
+    ok("S13 设置页按钮 → 嗅探浏览器窗口出现", sb)
+    if sb:
+        time.sleep(1.0)
+        fp = os.path.join(SHOTS, "sniff_browser_from_host.png")
+        sb.screenshot(path=fp)
+        ok("S14 宿主拉起的嗅探浏览器截图", os.path.getsize(fp) > 15000, fp)
+    try:
+        br and br.close()
+    except Exception:
+        pass
+    ui.click("[data-nav=all]") if ui.query_selector("[data-nav=all]") else None
 
 
 def main():
@@ -151,8 +282,8 @@ def main():
         if not info:
             raise SystemExit(2)
         core_pid = info["pid"]
-        lg = open(log, encoding="utf-8").read()
-        ok("宿主读到 SNIFFDL_READY", "core ready port=%d" % info["port"] in lg)
+        # runtime.json 先于宿主日志落盘：等一会儿再判（以前偶发红在这条竞态上）
+        ok("宿主读到 SNIFFDL_READY", wait(lambda: "core ready port=%d" % info["port"] in open(log, encoding="utf-8").read(), 5))
         ok("内核带 --parent-pid", ("--parent-pid" in open("/proc/%d/cmdline" % core_pid).read().replace("\0", " ")))
         rpc(info, "sniffdl.settings.set", {"outdir": os.path.join(T, "data", "out"), "clip_watch": False, "notify": True})
 
@@ -202,6 +333,8 @@ def main():
             r = rpc(info, "sniffdl.pet", "say", "宿主测试：内核 → 桌宠")
             ok("内核连上桌宠控制端口（sniffdl.pet say）", (r.get("result") or {}).get("ok"), r)
 
+            check_sniff_entry(p, ui, info, log)
+
             # 二次启动
             n0 = len(pids("--user-data " + os.path.join(T, "ud")))
             e2 = launch(["--remote-debugging-port=%d" % (CDP + 1)])
@@ -243,15 +376,22 @@ def main():
         ok("Electron 退出", rc is not None, "rc=%s" % rc)
         gone = wait(lambda: not alive(core_pid2) and not pids(CORE_PAT), 10)
         ok("内核进程已退出", gone)
-        gone2 = wait(lambda: not pids("aria2c"), 10)
-        ok("aria2c 进程已退出", gone2, pids("aria2c"))
+        cps = {core_pid, core_pid2}
+        gone2 = wait(lambda: not ours_aria2c(cps), 10)
+        ok("aria2c 进程已退出（本测试内核拉起的）", gone2, ours_aria2c(cps))
         ok("没有残留 Electron", wait(lambda: not pids("--user-data " + os.path.join(T, "ud")), 10))
+        ok("S15 宿主退出时一并关掉它拉起的嗅探浏览器", wait(lambda: not sb_pids(), 10), sb_pids())
         ok("runtime.json 已清理", not os.path.exists(os.path.join(T, "runtime.json")))
     finally:
         try:
             os.killpg(el.pid, signal.SIGKILL)
         except Exception:
             pass
+        for sp in sb_pids():                 # 嗅探浏览器是 detached 新进程组，单独收
+            try:
+                os.kill(sp, signal.SIGKILL)
+            except Exception:
+                pass
         srv.shutdown()
     bad = [r for r in RES if not r[1]]
     print("\n%d/%d 通过" % (len(RES) - len(bad), len(RES)))

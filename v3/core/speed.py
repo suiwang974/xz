@@ -409,10 +409,15 @@ def run_http(eng, url, outdir, name, headers, prog=None, cancel=None, conn=None,
             expired = False
             if ND is not None:
                 try:
-                    expired = bool(ND.expiry_state(url)["expired"])
+                    _ex = ND.expiry_state(url)
+                    # 403 且签名时间已过（哪怕还在时钟容差内）= 签名过期
+                    expired = bool(_ex["expired"]) or (st == 403 and _ex.get("left") is not None and _ex["left"] < 0)
                 except Exception:
                     expired = False
-            if e.fatal_link or expired:
+            if expired or e.kind == "expired":
+                # 签名过期：保留 .sdl/.sdlpart，「刷新地址」/重新推送新签名后只补剩下的（不回退 aria2，回退会丢进度）
+                raise _fatal(url, headers, st, str(e))
+            if e.fatal_link:
                 _discard(path)
                 raise _fatal(url, headers, st, str(e))
             if e.kind == "io" and "空间" in e.message:

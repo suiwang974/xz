@@ -72,12 +72,26 @@ def category_for(name, url, cat_rules_text, site_rules_text):
     return "其他"
 
 
+_RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(1, 10)} | {"lpt%d" % i for i in range(1, 10)}
+
+
+def _safe_name(name):
+    """清洗非法字符、去路径穿越、避开 Windows 保留名；空则 download。"""
+    s = _UNSAFE.sub("_", name or "").strip(" .")
+    if s.replace("_", "") == "":
+        return "download"
+    stem, ext = os.path.splitext(s)
+    if stem.lower() in _RESERVED:
+        s = "_" + s
+    return s
+
+
 def apply_template(tpl, name, url="", category="", now=None):
     """文件名模板：{name}=不含扩展名的原名 {ext}=扩展名 {date} {time} {host} {category}。
     模板里没写 {ext} 时自动补回原扩展名，绝不把文件改成没后缀。"""
     tpl = (tpl or "{name}").strip() or "{name}"
     if tpl == "{name}":
-        return name
+        return _safe_name(name)
     now = now or datetime.datetime.now()
     stem, ext = os.path.splitext(name or "")
     ext = ext.lstrip(".")
@@ -87,7 +101,7 @@ def apply_template(tpl, name, url="", category="", now=None):
         out = tpl.format(**vals)
     except Exception:
         out = stem
-    out = _UNSAFE.sub("_", out).strip(" .") or stem or "download"
+    out = _safe_name(out) if out.strip(" .") else (stem or "download")
     if ext and "{ext}" not in tpl:
         out += "." + ext
     if len(out) > 200:

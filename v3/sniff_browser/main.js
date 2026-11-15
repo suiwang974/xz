@@ -6,10 +6,12 @@
 //   m3u8/mpd 交内核内置分段下载合并；无清单的分段流（MSE 播放器逐个 fetch）合成 m3u8 经本机转发后同样交内核合并。
 // 启动：electron sniff_browser [--runtime v3/runtime.json] [--core-port N --core-token T] [--outdir 目录]
 //       [--theme dark|light|system] [--partition persist:sniffdl-browser] [--user-data 目录] [--url 起始网址]
-// 不碰 pet_electron/app/main.js：托盘/设置页入口由宿主日后用同样命令拉起本程序（见 README）。
+// 入口：宿主托盘「打开嗅探浏览器」/ 设置页按钮（sniffdlHost.openSniffBrowser）用宿主自己的 Electron 拉起本程序（见 README）。
+//       测试模式（SNIFFDL_SNIFF_TEST=1 + --test-insecure-localhost）才放行本机自签证书。
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const crypto = require('crypto');
 const { app, BrowserWindow, WebContentsView, ipcMain, session, nativeTheme, clipboard, Menu } = require('electron');
 const C = require('./lib/classify');
@@ -26,8 +28,10 @@ function arg(name, def) {
 
 const HERE = __dirname;
 const V3 = path.resolve(HERE, '..');
+// 打包后本目录在 SniffDL/_internal/sniff_browser：程序目录（runtime.json、pet_electron/）是 _internal 的上一级
+const APPDIR = path.basename(V3).toLowerCase() === '_internal' ? path.dirname(V3) : V3;
 if (arg('user-data')) app.setPath('userData', path.resolve(arg('user-data')));
-const RUNTIME = path.resolve(arg('runtime', process.env.SNIFFDL_RUNTIME || path.join(V3, 'runtime.json')));
+const RUNTIME = path.resolve(arg('runtime', process.env.SNIFFDL_RUNTIME || path.join(APPDIR, 'runtime.json')));
 const OUTDIR = arg('outdir', '');
 const PARTITION = arg('partition', 'persist:sniffdl-browser');
 const START_URL = arg('url', '');
@@ -36,6 +40,41 @@ const rpc = new CoreRpc({ runtime: RUNTIME, port: arg('core-port', process.env.S
 const LOG = path.join(app.getPath('userData'), 'sniff_browser.log');
 const PREFS = path.join(app.getPath('userData'), 'sniff_browser.json');
 const TOOLBAR_H = 52;
+// 测试模式放行本机自签证书：必须同时有环境变量 SNIFFDL_SNIFF_TEST=1 和参数 --test-insecure-localhost，且只对 127.x/localhost/::1。
+// 正常使用（托盘/设置页/bat 拉起）两者都不会带 → 证书照常校验，自签/过期证书的网站打不开。
+const INSECURE_LOCAL = process.env.SNIFFDL_SNIFF_TEST === '1' && process.argv.includes('--test-insecure-localhost');
+function isLocalHost(h) { return /^(127(\.\d{1,3}){3}|localhost|\[?::1\]?)$/i.test(String(h || '')); }
+
+// 清单/转发用的 GET（跟随跳转 ≤5 次）。用 http/https 模块而不是全局 fetch：测试模式下要对本机放行自签证书，全局 fetch 做不到。
+function httpGet(url, headers, hops) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (e) { reject(e); return; }
+    const mod = u.protocol === 'https:' ? https : (u.protocol === 'http:' ? http : null);
+    if (!mod) { reject(new Error('不支持的协议 ' + u.protocol)); return; }
+    const opt = { method: 'GET', headers: headers || {}, timeout: 15000 };
+    if (mod === https && INSECURE_LOCAL && isLocalHost(u.hostname)) opt.rejectUnauthorized = false;
+    const req = mod.request(u, opt, (res) => {
+      const loc = res.headers.location;
+      if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
+        res.resume();
+        if ((hops || 0) >= 5) { reject(new Error('跳转太多')); return; }
+        resolve(httpGet(new URL(loc, u).href, headers, (hops || 0) + 1));
+        return;
+      }
+      const bufs = [];
+      res.on('data', (c) => bufs.push(c));
+      res.on('end', () => {
+        const body = Buffer.concat(bufs).toString('utf8');
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, url: u.href, text: async () => body });
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 function log(...a) {
   try { fs.mkdirSync(path.dirname(LOG), { recursive: true }); fs.appendFileSync(LOG, new Date().toISOString() + ' ' + a.join(' ') + '\n'); } catch (e) { /* 忽略 */ }
@@ -177,7 +216,7 @@ async function fetchManifest(rec, kind) {
     if (ref) h.Referer = ref;
     const ck = hdrGet(rec.reqHeaders, 'cookie') || await cookieFor(rec.url);
     if (ck) h.Cookie = ck;
-    const r = await fetch(rec.url, { headers: h, redirect: 'follow' });
+    const r = await httpGet(rec.url, h);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const text = await r.text();
     const m = kind === 'mpd' ? C.parseMpd(text, r.url || rec.url) : C.parseM3u8(text, r.url || rec.url);
@@ -226,7 +265,7 @@ const synthSrv = http.createServer(async (req, res) => {
   try {
     let body = e.body;
     if (e.type === 'proxy') {
-      const r = await fetch(e.url, { headers: e.headers, redirect: 'follow' });
+      const r = await httpGet(e.url, e.headers);
       if (!r.ok) { res.writeHead(r.status); res.end(); return; }
       body = C.absolutizeM3u8(await r.text(), r.url || e.url);
     }
@@ -380,9 +419,13 @@ function latin1(v) { return String(v == null ? '' : v).replace(/[^\x20-\x7e\xa0-
 function createWindow() {
   ses = session.fromPartition(PARTITION);
   ses.setUserAgent(cleanUA(ses.getUserAgent()));
+  if (INSECURE_LOCAL) {
+    log('测试模式：放行本机（127.x/localhost）自签证书');
+    ses.setCertificateVerifyProc((req, cb) => cb(isLocalHost(req.hostname) ? 0 : -3));   // -3 = 按 Chromium 自己的校验结果
+  }
   installSniffer(ses);
   win = new BrowserWindow({ width: 1360, height: 880, minWidth: 960, minHeight: 600, title: 'SniffDL 嗅探浏览器',
-    icon: path.join(V3, 'pet_electron', 'app', 'icon.png'), show: true,
+    icon: path.join(APPDIR, 'pet_electron', 'app', 'icon.png'), show: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#0F1726' : '#EEF3FB',
     webPreferences: { preload: path.join(HERE, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false } });
   Menu.setApplicationMenu(null);
@@ -404,7 +447,12 @@ function createWindow() {
   });
   wc.on('did-start-loading', navState);
   wc.on('did-stop-loading', navState);
-  wc.on('did-fail-load', (e, code, desc, url, isMain) => { if (isMain && code !== -3) toast('打不开：' + desc + '（' + code + '）', 'err'); });
+  wc.on('did-fail-load', (e, code, desc, url, isMain) => {
+    if (!isMain || code === -3) return;
+    // -200…-299 = 证书错误（自签、过期、域名不符）：说人话，并说明是有意不打开
+    if (code <= -200 && code > -300) toast('打不开：网站证书不受信任（' + desc + '），为安全起见没有打开', 'err');
+    else toast('打不开：' + desc + '（' + code + '）', 'err');
+  });
   win.webContents.on('did-finish-load', () => {
     applyTheme(); navState(); scheduleUpdate();
     if (START_URL) { view.setVisible(true); wc.loadURL(normalizeUrl(START_URL)); }
@@ -435,7 +483,7 @@ ipcMain.handle('sb:layout', (e, l) => {
   fitView();
   return layout;
 });
-ipcMain.handle('sb:state', () => ({ groups: groups(), conn: rpc.conn(), theme, dark: nativeTheme.shouldUseDarkColors,
+ipcMain.handle('sb:state', () => ({ groups: groups(), conn: rpc.conn(), theme, dark: nativeTheme.shouldUseDarkColors, insecureLocal: INSECURE_LOCAL,
   page: current, outdir: OUTDIR, bounds: win ? win.getContentBounds() : null }));
 ipcMain.handle('sb:push', (e, keys) => pushKeys(Array.isArray(keys) ? keys : [keys]));
 ipcMain.handle('sb:pushAll', (e, onlyNew) => {
@@ -454,10 +502,20 @@ ipcMain.handle('sb:ping', async () => {
 });
 nativeTheme.on('updated', () => { if (theme === 'system') applyTheme(); });
 
-const gotLock = arg('user-data') ? true : app.requestSingleInstanceLock();
+// 起始网址经 additionalData 交给已开的实例：second-instance 的 argv 是 Chromium 整理过的命令行（开关被挪到前面、
+// 「--url 值」会被拆开，实测值变成了 --allow-file-access-from-files），不能靠它取参数
+const gotLock = arg('user-data') ? true : app.requestSingleInstanceLock({ url: START_URL || '' });
 if (!gotLock) app.quit();
 else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  // 再次从托盘/设置页打开：拉到前台；带 --url 时在已开的窗口里打开该网址
+  app.on('second-instance', (e, argv, cwd, data) => {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show(); win.focus();
+    const u = data && typeof data.url === 'string' && data.url ? normalizeUrl(data.url) : '';
+    log('second-instance url=' + (u || '-'));
+    if (u && view) { view.setVisible(true); fitView(); view.webContents.loadURL(u).catch(() => {}); }
+  });
   app.whenReady().then(() => { log('start runtime=' + RUNTIME + ' partition=' + PARTITION); createWindow(); });
   app.on('window-all-closed', () => app.quit());
 }

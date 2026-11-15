@@ -127,6 +127,16 @@ class _Worker:
         self.demoted = False
 
 
+def _same_resource(a, b):
+    """两个地址是否指向同一资源：scheme+host+path 相同（签名/过期参数在 query 里，换签名不算换文件）。"""
+    try:
+        from urllib.parse import urlsplit
+        x, y = urlsplit(a), urlsplit(b)
+        return bool(x.netloc) and (x.scheme, x.netloc.lower(), x.path) == (y.scheme, y.netloc.lower(), y.path)
+    except Exception:
+        return False
+
+
 class DownloadTask:
     def __init__(self, url, headers, out_path, on_progress=None, *, expected_hash=None,
                  proxies=None, verify=True, timeout=(15, 30), profile=None,
@@ -414,7 +424,11 @@ class DownloadTask:
     def _probe_and_run(self):
         side = self.sidecar.load()
         resume = None
-        if side and side.get("url") == self.url and side.get("ranges") and os.path.exists(self.tmp_path):
+        if side and (side.get("url") == self.url or getattr(self, "resume_any_url", False)
+                     or _same_resource(side.get("url") or "", self.url)) \
+                and side.get("ranges") and os.path.exists(self.tmp_path):
+            # 网盘签名直链过期后换新签名（同 scheme/host/path、只换 query）或「刷新地址」：照样续传；
+            # 真正是不是同一个文件由下面的 total/ETag/Last-Modified 校验把关，不一致就从头下
             resume = side
         elif side:
             self.sidecar.remove()

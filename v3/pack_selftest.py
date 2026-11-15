@@ -45,6 +45,79 @@ REQUIRED_DATA = [
     ("sniff_browser/package.json", "嗅探浏览器 package.json"),
 ]
 
+# 嗅探浏览器（A17）整目录：入口三件在 REQUIRED_DATA 里逐项报；这里是宿主真能把它跑起来所需的全部文件。
+# 冻结布局（PyInstaller 6 onedir + 便携包）：
+#   SniffDL/SniffDL.exe
+#   SniffDL/_internal/sniff_browser/…        ← spec datas（目录整体）
+#   SniffDL/pet_electron/electron.exe         ← 宿主运行时（便携包另行放入，不归 PyInstaller 管）
+#   SniffDL/pet_electron/app/main.js          ← 宿主；V3 = app/../.. = SniffDL/
+# 宿主 findSniffBrowser() 依次找：$SNIFFDL_SNIFF_BROWSER_DIR → V3/sniff_browser → V3/_internal/sniff_browser
+#   → resources/../../_internal/sniff_browser；用宿主自己的 process.execPath（pet_electron/electron.exe）拉起，
+#   不另找 Electron。嗅探浏览器自己在 _internal 下时把程序目录当作上一级（runtime.json、图标）。
+SNIFF_BROWSER_FILES = ["main.js", "preload.js", "package.json", "lib/classify.js", "lib/core_rpc.js",
+                       "ui/index.html", "ui/app.js", "ui/style.css"]
+
+
+def app_dir():
+    """程序目录：冻结 = exe 所在目录（SniffDL/）；源码 = 本文件所在目录（v3/）。"""
+    return os.path.dirname(os.path.abspath(sys.executable)) if is_frozen() else os.path.dirname(os.path.abspath(__file__))
+
+
+def host_sniff_candidates(base=None):
+    """与 pet_electron/app/main.js findSniffBrowser() 同序（V3 = 程序目录）。"""
+    base = base or app_dir()
+    out = []
+    if os.environ.get("SNIFFDL_SNIFF_BROWSER_DIR"):
+        out.append(os.path.abspath(os.environ["SNIFFDL_SNIFF_BROWSER_DIR"]))
+    out += [os.path.join(base, "sniff_browser"), os.path.join(base, "_internal", "sniff_browser")]
+    return out
+
+
+def find_sniff_browser(base=None):
+    for d in host_sniff_candidates(base):
+        if os.path.isfile(os.path.join(d, "main.js")) and os.path.isfile(os.path.join(d, "package.json")):
+            return d
+    return None
+
+
+def electron_runtime(base=None):
+    """便携包/冻结：pet_electron/electron(.exe)；源码开发态另认 node_modules 里的 Electron 与 $SNIFFDL_ELECTRON。"""
+    base = base or app_dir()
+    names = ("electron.exe",) if sys.platform == "win32" else ("electron", "electron.exe")
+    cands = [os.path.join(base, "pet_electron", n) for n in names]
+    if not is_frozen():
+        cands += [os.path.join(base, "pet_electron", "node_modules", "electron", "dist", n) for n in names]
+        if os.environ.get("SNIFFDL_ELECTRON"):
+            cands.append(os.environ["SNIFFDL_ELECTRON"])
+    for fp in cands:
+        if os.path.isfile(fp):
+            return fp
+    return None
+
+
+def check_sniff_browser(base=None):
+    """宿主视角：① 能找到 sniff_browser/ 且文件齐、package.json 入口对 ② pet_electron 运行时在（建议项：
+    exe 单独构建时还没放 pet_electron，便携包里才有，缺它只警告）。"""
+    items = []
+    d = find_sniff_browser(base)
+    miss = [f for f in SNIFF_BROWSER_FILES if not d or not os.path.isfile(os.path.join(d, *f.split("/")))]
+    entry = ""
+    if d:
+        try:
+            with open(os.path.join(d, "package.json"), encoding="utf-8") as f:
+                entry = json.load(f).get("main", "")
+        except Exception as ex:  # noqa: BLE001
+            entry = "坏的 package.json：%s" % ex
+    ok = bool(d) and not miss and entry == "main.js"
+    items.append(_item("嗅探浏览器可被宿主找到（%d 个文件）" % len(SNIFF_BROWSER_FILES), ok,
+                       d if ok else ("找不到 sniff_browser/（查了 %s）" % " | ".join(host_sniff_candidates(base)) if not d
+                                     else "缺 %s；package.json main=%r" % (", ".join(miss) or "无", entry))))
+    rt = electron_runtime(base)
+    items.append(_item("嗅探浏览器运行时 pet_electron/electron", bool(rt),
+                       rt or "没有 pet_electron/electron(.exe)：托盘/设置页打不开嗅探浏览器（便携包须带 pet_electron/）",
+                       fatal=False))
+    return items
+
 CN_DIRNAME = "自检 中文目录"
 CN_FILENAME = "写入测试_✓.txt"
 
@@ -154,6 +227,8 @@ def check_resources(required=None):
     for rel, why in (REQUIRED_DATA if required is None else required):
         fp = find_resource(rel)
         items.append(_item("%s 在包内" % why, bool(fp), fp or "缺 %s（查 spec datas）" % rel))
+    if required is None:
+        items += check_sniff_browser()
     return items
 
 

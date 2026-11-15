@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""tray_close 宿主测试：开(默认)→关窗缩托盘、Electron 仍在；关→关窗即退出（含内核）。"""
+"""tray_close 宿主测试：开(默认)→关窗缩托盘、Electron 仍在（此时托盘「打开嗅探浏览器」照样能开窗、退出时一起关）；关→关窗即退出（含内核）。"""
 import json, os, shutil, sys, signal, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import host_electron_test as H
@@ -35,6 +35,16 @@ def run(tray_close):
             if tray_close:
                 H.ok(tag + "关窗后 Electron 仍在（缩托盘）", el.poll() is None)
                 H.ok(tag + "内核仍在", H.alive(info["pid"]))
+                # 计划 2：主窗已缩进托盘时，托盘菜单「打开嗅探浏览器」照样能用（真点击 MenuItem）
+                H.main_eval("__sdlTrayMenu.items.find(i => i.label === '打开嗅探浏览器').click()")
+                br2, sb = H.sniff_window(p)
+                H.ok(tag + "缩托盘后点「打开嗅探浏览器」→ 窗口出现", sb)
+                H.ok(tag + "嗅探浏览器连上本内核", sb and H.wait(lambda: str(info["port"]) in sb.inner_text("#conn")
+                                                           and "内核已连接" in sb.inner_text("#conn"), 15))
+                try:
+                    br2 and br2.close()
+                except Exception:
+                    pass
                 try:
                     ui.evaluate("window.sniffdlHost.quit()")
                 except Exception:
@@ -48,11 +58,18 @@ def run(tray_close):
             except Exception:
                 pass
         H.wait(lambda: el.poll() is not None, 20)
+        if tray_close:
+            H.ok(tag + "退出 SniffDL 时嗅探浏览器一起关", H.wait(lambda: not H.sb_pids(), 10), H.sb_pids())
     finally:
         try:
             os.killpg(el.pid, signal.SIGKILL)
         except Exception:
             pass
+        for sp in H.sb_pids():
+            try:
+                os.kill(sp, signal.SIGKILL)
+            except Exception:
+                pass
 
 
 run(True)

@@ -23,12 +23,38 @@
 - 参数：`--runtime <runtime.json>`（默认 程序目录/runtime.json）`--core-port N --core-token T`（直接指定内核）`--outdir 目录`
   `--theme dark|light|system` `--partition 名` `--user-data 目录`（测试隔离）`--url 起始网址`。
 
-## 待接线（不在本目录，避免和 pet_electron 占用冲突）
-宿主托盘 / 设置页加「打开嗅探浏览器」：在 `pet_electron/app/main.js` 托盘菜单模板里加一项，
-`spawn(process.execPath, [path.join(V3, 'sniff_browser'), '--runtime', RUNTIME], {detached:true, stdio:'ignore'}).unref()`；
-界面经 `sniffdlHost` 暴露 `openSniffBrowser()` 后在设置页/工具栏放按钮。打包时 `SniffDL.spec` 需把 `sniff_browser/` 整目录带上。
+## 入口（已接线，11-15）
+- 托盘菜单「打开嗅探浏览器」（在「从剪贴板导入」之后；主窗缩托盘时也能用）。
+- 设置 → 工具与诊断 → 第一行「打开嗅探浏览器」：经 `sniffdlHost.openSniffBrowser(url?)`（preload 暴露，返回 `{ok, pid, dir}`）。
+  网页界面 / pywebview 形态没有这个能力 → 按钮禁用，说明「只在桌面版里可用」。
+- 宿主 `pet_electron/app/main.js` 的 `openSniffBrowser()`：`spawn(process.execPath, [dir, '--runtime', RUNTIME, (--no-sandbox), (--url U)], {detached:true})`。
+  用宿主自己的 Electron（打包后 = `SniffDL/pet_electron/electron.exe`，带 default_app，能跑目录参数），不另找 Electron。
+  重复点击：本程序的单实例锁把已开窗口拉到前台（带 `--url` 时在已开窗口里打开）。宿主退出时一并关掉它拉起的嗅探浏览器。
+  `SNIFFDL_SNIFF_ARGS='["--user-data","…"]'` 追加参数（测试隔离用）；`SNIFFDL_SNIFF_BROWSER_DIR` 覆盖目录。
+
+## 打包后的位置（PyInstaller 6 onedir）
+```
+SniffDL/SniffDL.exe
+SniffDL/_internal/sniff_browser/…     ← SniffDL.spec datas（整目录，~80 KB 纯脚本）
+SniffDL/_internal/ui/…
+SniffDL/pet_electron/electron.exe      ← 便携包另放（不归 PyInstaller）
+SniffDL/pet_electron/app/main.js       ← 宿主，V3 = app/../.. = SniffDL/
+```
+宿主 `findSniffBrowser()` 依次找：`$SNIFFDL_SNIFF_BROWSER_DIR` → `V3/sniff_browser`（源码/便携）→ `V3/_internal/sniff_browser`（冻结）
+→ `resources/../../_internal/sniff_browser`；界面 `ui/` 同样先程序目录再 `_internal`。本程序在 `_internal` 下时把上一级当程序目录
+（默认 `runtime.json`、托盘图标）。`SniffDL.exe --selftest` 有两项：「嗅探浏览器可被宿主找到（8 个文件）」（必过）、
+「嗅探浏览器运行时 pet_electron/electron」（建议项，exe 单独构建时还没放 pet_electron，只警告）。
+
+## 证书
+正常使用照常校验证书（自签/过期证书的站打不开，面板不记任何东西）。只有**同时**有环境变量 `SNIFFDL_SNIFF_TEST=1` 和参数
+`--test-insecure-localhost` 时才放行自签证书，且只对 127.x / localhost / ::1（`setCertificateVerifyProc` + 清单拉取的 https 模块）。托盘/设置页/bat 都不带。
 
 ## 测试
+- `python3 tests/sniff_browser_test.py --https`：同一批页面改由本机自签 TLS 服务器提供（Cookie 带 Secure），先验非测试模式被拒、
+  测试模式也不放行非本机域名（`--host-resolver-rules` 把 sniff-fake.test 映射到本机），再跑全套 + sha256（33 断言，截图 `sniff_browser_https_*.png`）
+- 宿主入口：`tests/host_electron_test.py`（S1–S15：托盘真点击/设置页按钮/关窗即退/宿主退出一起关/深浅色入口截图）、`tests/host_tray_test.py`
+- 打包布局：`tests/host_frozen_layout_test.py`（摆 onedir 目录跑真宿主；`SDL_FROZEN_DIST=<dist/SniffDL>` 用真 PyInstaller 产物 + 产物内核）、
+  `tests/pack_selftest_test.py` 第 15 节
 - `node tests/sniff_browser_unit.js`（分类/去重/折叠/合成清单，22 断言）
 - `sh tests/host_xvfb.sh && PATH=/workspace/work/sdl/speed/tools:$PATH python3 tests/sniff_browser_test.py`
   （真 Electron + 真内核 + 本地造页：Cookie 视频、Referer+AES-128 的 HLS、MSE 分段、POST 附件、302 下载；22 断言，含 sha256 与深浅色截图

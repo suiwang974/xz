@@ -283,13 +283,26 @@ async function runSelftest() {
   await modal({ title: r?.ok ? '自检通过' : '自检发现问题', icon: r?.ok ? 'checkc' : 'alert', iconColor: r?.ok ? 'var(--ok)' : 'var(--err)',
     body: list, actions: [{ label: '知道了', pri: true, value: true }] });
 }
+// 嗅探浏览器（A17）：桌面版宿主（Electron）经 sniffdlHost.openSniffBrowser() 另起窗口；网页/pywebview 形态没有这个能力 → 按钮禁用并说明
+async function openSniffBrowser() {
+  const fn = window.sniffdlHost?.openSniffBrowser;
+  if (!fn) { toast({ kind: 'warn', title: '嗅探浏览器', body: '只有桌面版 SniffDL 能打开嗅探浏览器' }); return; }
+  const r = await fn().catch((e) => ({ ok: false, error: String(e.message || e) }));
+  toast(r?.ok ? { kind: 'ok', title: '已打开嗅探浏览器', body: '在新窗口里打开网页，右侧会列出嗅探到的视频和文件' }
+    : { kind: 'err', title: '打不开嗅探浏览器', body: r?.error || '' });
+}
 function toolsCard() {
   const cookieLine = h('span.muted#ckInfo', '读取中…');
   const site = h('input.input#ckSite', { placeholder: '登录页地址，留空 = B 站', style: { width: '260px' } });
   api.rpc('sniffdl.cookie.info').then((c) => { cookieLine.textContent = `已保存 ${c?.stored ?? 0} 条 Cookie · 当前来源：${c?.mode || '自动'}`; }).catch(() => { cookieLine.textContent = '内核未返回 Cookie 信息'; });
   const d = h('details.card#toolsCard', { 'data-sec': '工具与诊断', open: openSecs.has('工具与诊断') },
-    h('summary', h('span.svg.chev', { html: icon('chev', 's14') }), h('h3', '工具与诊断'), h('span.sub', '打开目录 · 自检 · 登录')),
+    h('summary', h('span.svg.chev', { html: icon('chev', 's14') }), h('h3', '工具与诊断'), h('span.sub', '嗅探浏览器 · 打开目录 · 自检 · 登录')),
     h('div.cb',
+      h('div.set', h('div.l', h('b', '嗅探浏览器'), h('small', window.sniffdlHost?.openSniffBrowser
+        ? '内置浏览器：打开网页时记录它加载的视频、m3u8、附件（带 Cookie/Referer），一键交给 SniffDL 下载'
+        : '内置浏览器只在桌面版 SniffDL 里可用（当前是网页界面）')),
+        h('div.c', h('button.btn.pri#btnSniffBrowser', { type: 'button', disabled: !window.sniffdlHost?.openSniffBrowser, on: { click: openSniffBrowser } },
+          h('span', { html: icon('sniff', 's14') }), '打开嗅探浏览器'))),
       h('div.set', h('div.l', h('b', '常用位置'), h('small', '在系统文件管理器里打开')),
         h('div.c', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
           toolBtn('btnOpenDir', '打开保存目录', async () => { const r = await api.rpc('sniffdl.os.openOutdir').catch((e) => ({ ok: false, error: String(e.message || e) })); toast(r?.ok === false ? { kind: 'err', title: '打不开', body: r.error || '' } : { kind: 'ok', title: '已打开保存目录' }); }),

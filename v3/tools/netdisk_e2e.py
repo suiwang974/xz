@@ -18,6 +18,8 @@
   D 同一文件有个「待继续(paused)」旧任务（记忆系统恢复出来的）→ 再推新链接必须真下，不能返回旧 gid 就完事
   E 共享 aria2 守护进程队列已满（BT/别的任务占满 max-concurrent-downloads）→ 推送必须照样开下，不能无限排队
   F 带 token 的推送 / 错 token 必须报错（不能假成功）
+  I （--v3）真落盘：Cookie+UA+Referer 三件套保留、单连接限速下多连接加速、暂停→签名过期→继续报中文「过期」→
+    刷新地址续传（只补剩下的）、Referer 错 → 中文原因
   --bench：单连接限速 mock 上测吞吐（多连接参数前后对比用）
 """
 import argparse
@@ -196,7 +198,7 @@ def mock_url(port, exp_delta=3600, fn="hanshuang-pojia-2.0.2.zip", tag="ngTX6F13
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--aria2c", default=shutil.which("aria2c") or os.path.expanduser("~/bin/aria2c"))
-    ap.add_argument("--only", default="A,B,C,D,E,F,G,H")
+    ap.add_argument("--only", default="A,B,C,D,E,F,G,H,I")
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--v3", action="store_true", help="被测对象 = 自起的 v3 内核子进程（只跑 A,B,C,D,F,G,H 里适用的）")
     ap.add_argument("--mb", type=int, default=8)
@@ -433,6 +435,102 @@ def main():
                 ND.PROFILES.pop(0)
                 M.CFG["ua"] = "quark-cloud-drive"
 
+
+        if "I" in only and a.v3:
+            # 计划12（11-15 rn）：网盘直链真落盘。mock 同时要 Cookie + UA + Referer（防盗链），单连接限速
+            def stats():
+                return json.loads(urllib.request.urlopen("http://127.0.0.1:%d/__stats" % mport).read())
+            def find_out(name):
+                for d, _, fs in os.walk(app.cfg["outdir"]):
+                    if name in fs:
+                        return os.path.join(d, name)
+                return ""
+            def sha_of(fp):
+                return hashlib.sha256(open(fp, "rb").read()).hexdigest() if fp and os.path.isfile(fp) else ""
+            M.CFG["referer"] = "pan.quark.cn"
+            M.CFG["conn_kbps"] = 512
+            urllib.request.urlopen("http://127.0.0.1:%d/__reset" % mport).read()
+            link = mock_url(mport, fn="ref3.zip", tag="ngTX6F13i")
+            r = rpc.call("aria2.addUri", linkswift_addUri(link, "ref3.zip", good_hdr))
+            st, dt = wait_task(rpc, r.get("result"), 90)
+            fp = find_out("ref3.zip")
+            ok("I1 Cookie+UA+Referer 三件套 + 单连接限速 → 真落盘且 sha256 正确",
+               st and st.get("status") == "complete" and sha_of(fp) == want, "status=%s 用时%.1fs %s" % (st and st.get("status"), dt, fp))
+            reqs = [q for q in stats()["reqs"] if q["path"].startswith("/ngTX6F13i")]
+            ok("I2 每个请求都保留推送的 UA/Cookie/Referer（一个 403 都没有）",
+               reqs and all(q["ua"] == LINKSWIFT_QUARK_UA and q["cookie"] == good_hdr["Cookie"] and "pan.quark.cn" in q["referer"]
+                            and q.get("status") in (200, 206) for q in reqs), "%d 请求 例=%s" % (len(reqs), reqs[:1]))
+            mc = stats()["max_conc"]
+            single = (M.CFG["size"] / 1024.0) / 512           # 单连接跑完的秒数
+            ok("I3 多连接加速：并发>1 且用时 < 单连接理论值的 1/2（单连接 %.0fs）" % single,
+               mc > 1 and st and st.get("status") == "complete" and dt < single / 2, "max_conc=%d 用时%.1fs" % (mc, dt))
+            # 推送里没有 Referer：按网盘规则补 Referer，仍能过防盗链
+            urllib.request.urlopen("http://127.0.0.1:%d/__reset" % mport).read()
+            link = mock_url(mport, fn="noref.zip", tag="ngTX6F13j")
+            r = rpc.call("aria2.addUri", [[link], {"out": "noref.zip", "header": ["User-Agent: " + LINKSWIFT_QUARK_UA,
+                                                                                  "Cookie: " + good_hdr["Cookie"]]}])
+            st, dt = wait_task(rpc, r.get("result"), 60)
+            reqs = [q for q in stats()["reqs"] if q["path"].startswith("/ngTX6F13j")]
+            ok("I4 推送缺 Referer → 按网盘规则补 Referer 过防盗链并下完",
+               st and st.get("status") == "complete" and reqs and all("pan.quark.cn" in q["referer"] for q in reqs),
+               "status=%s referer=%s" % (st and st.get("status"), reqs[0]["referer"] if reqs else "-"))
+            # Referer 给错 → 403 → 失败原因是中文、不是裸英文
+            link = mock_url(mport, fn="badref.zip", tag="ngTX6F13k")
+            r = rpc.call("aria2.addUri", linkswift_addUri(link, "badref.zip", dict(good_hdr, Referer="https://evil.example/")))
+            st, dt = wait_task(rpc, r.get("result"), 60)
+            em = (st or {}).get("errorMessage") or ""
+            import re as _re
+            ok("I5 Referer 错（防盗链 403）→ error 且原因为中文、含 403",
+               st and st.get("status") == "error" and _re.search(r"[\u4e00-\u9fff]", em) and "403" in em, em[:120])
+            # 断点续传 + 签名过期：下到一半暂停 → 等签名过期 → 继续 → 中文「过期」→ 刷新地址续传只补剩下的
+            M.CFG["conn_kbps"] = 192
+            M.CFG["auth_ttl"] = 1800           # 按阿里 CDN A 型：auth_key 第 1 段 + 1800s 才失效（与内核对非夸克站的推断一致）
+            urllib.request.urlopen("http://127.0.0.1:%d/__reset" % mport).read()
+            link = mock_url(mport, exp_delta=8 - 1800, fn="resume.zip", tag="ngTX6F13r")
+            r = rpc.call("aria2.addUri", linkswift_addUri(link, "resume.zip", good_hdr))
+            gid = r.get("result")
+            t0 = time.time()
+            got = 0
+            while time.time() - t0 < 8:
+                s0 = (rpc.call("aria2.tellStatus", [gid, ["status", "completedLength"]]).get("result") or {})
+                got = int(s0.get("completedLength") or 0)
+                if got >= 1024 * 1024:
+                    break
+                time.sleep(0.2)
+            rpc.call("aria2.pause", [gid])
+            t1 = time.time()
+            while time.time() - t1 < 10:
+                s1 = rpc.call("aria2.tellStatus", [gid]).get("result") or {}
+                if s1.get("status") == "paused":
+                    break
+                time.sleep(0.2)
+            ok("I6 下到一半（≥1MB）可暂停，暂停时已下部分保留", s1.get("status") == "paused" and got >= 1024 * 1024 and
+               int(s1.get("completedLength") or 0) < M.CFG["size"], "status=%s got=%d done=%s" % (s1.get("status"), got, s1.get("completedLength")))
+            while time.time() < t0 + 10:          # 等签名过期（exp_delta=8）
+                time.sleep(0.3)
+            rpc.call("aria2.unpause", [gid])
+            st, dt = wait_task(rpc, gid, 40)
+            em = (st or {}).get("errorMessage") or ""
+            ok("I7 继续时签名已过期 → error 且中文提示「链接已过期」并指引重新获取",
+               st and st.get("status") == "error" and "链接已过期" in em and "刷新地址" in em, em[:140])
+            b0 = stats()["bytes"]
+            new = mock_url(mport, fn="resume.zip", tag="ngTX6F13r")
+            rr = rpc.call("sniffdl.task.refreshUrl", [gid, new])
+            ok("I8 sniffdl.task.refreshUrl 换新签名地址被接受", (rr.get("result") or {}).get("ok") is True, str(rr)[:100])
+            st, dt = wait_task(rpc, gid, 90)
+            fp = find_out("resume.zip")
+            ok("I9 换地址后续传完成且 sha256 正确", st and st.get("status") == "complete" and sha_of(fp) == want,
+               "status=%s err=%s %s" % (st and st.get("status"), (st or {}).get("errorMessage", "")[:60], fp))
+            sent = stats()["bytes"] - b0
+            ok("I10 续传只补剩下的（换地址后服务端发出 %.1fMB < 全量 %.1fMB - 已下 0.8MB）" % (sent / 1048576.0, M.CFG["size"] / 1048576.0),
+               0 < sent <= M.CFG["size"] - 800 * 1024, "sent=%d" % sent)
+            rq = [q for q in stats()["reqs"] if q["path"].startswith("/ngTX6F13r") and q.get("status") in (200, 206) and q["ts"] > t1]
+            ok("I11 续传请求带 Range 且仍保留 UA/Cookie/Referer", rq and all(q["range"] for q in rq) and
+               all(q["ua"] == LINKSWIFT_QUARK_UA and q["cookie"] == good_hdr["Cookie"] and "pan.quark.cn" in q["referer"] for q in rq),
+               "%d 请求 例=%s" % (len(rq), rq[:1]))
+            M.CFG["referer"] = ""
+            M.CFG["conn_kbps"] = 0
+            M.CFG["auth_ttl"] = 0
         if a.bench:
             bench(app, rpc, M, mport, a.bench_mb, a.bench_kbps, a.bench_slow_every)
     finally:

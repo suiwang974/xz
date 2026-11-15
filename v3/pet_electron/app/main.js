@@ -6,7 +6,9 @@
 //   - 主窗加载 v3/ui/index.html（file://，界面通过 preload 的 window.sniffdlHost.conn() 拿连接）。
 //   - 桌宠窗：铺满主屏工作区的透明置顶窗口，行为与 v2 桌宠完全一致（命中门控/控制 API/sniffpet:// 协议）。
 //     内核经环境变量 SNIFFDL_PET_PORT/SNIFFDL_PET_TOKEN 连桌宠控制端口（pet_bridge attach 模式）。
-//   - 托盘：显示主窗、开始/停止全部、乌龟模式、从剪贴板导入、显示/隐藏桌宠、退出。关闭主窗 = 进托盘。
+//   - 托盘：显示主窗、开始/停止全部、乌龟模式、从剪贴板导入、打开嗅探浏览器、显示/隐藏桌宠、退出。关闭主窗 = 进托盘。
+//   - 嗅探浏览器（sniff_browser/，A17）：托盘或界面 sniffdlHost.openSniffBrowser() 用本宿主同一个 Electron（process.execPath）
+//     另起进程跑；目录查找见 findSniffBrowser()（开发态 v3/sniff_browser，打包后 SniffDL/_internal/sniff_browser）。
 // 命令行（均可省略）：--port 桌宠控制端口(6801) --token 桌宠令牌 --hidden 1(桌宠初始隐藏) --state 桌宠状态文件
 //   --runtime 内核 runtime.json --data-dir 内核数据目录 --core-port 内核端口 --user-data Electron 数据目录(测试隔离)
 //   --no-main 1(启动时不弹主窗，只进托盘) --no-pet 1(不建桌宠窗)
@@ -26,7 +28,13 @@ function arg(name, dft) {
 const HERE = __dirname;                                  // pet_electron/app
 const ROOT = path.join(HERE, '..');                      // pet_electron
 const V3 = path.resolve(arg('v3-dir', process.env.SNIFFDL_V3_DIR || path.join(ROOT, '..')));   // 程序目录（ui/、sniffdl_core.py）
-const UI_INDEX = path.join(V3, 'ui', 'index.html');
+// 打包后（PyInstaller onedir）datas 在 SniffDL/_internal/ 下，pet_electron/ 与 _internal/ 同级：程序目录找不到再找 _internal
+function resDir(rel) {
+  const c = [path.join(V3, rel), path.join(V3, '_internal', rel)];
+  for (const d of c) { try { if (fs.statSync(d).isDirectory()) return d; } catch (e) {} }
+  return c[0];
+}
+const UI_INDEX = path.join(resDir('ui'), 'index.html');
 const RUNTIME = path.resolve(arg('runtime', path.join(V3, 'runtime.json')));
 const DATA_DIR = arg('data-dir', '');
 const CORE_PORT = parseInt(arg('core-port', '0'), 10) || 0;
@@ -260,7 +268,7 @@ async function startCore() {
   }
   const cmd = coreCmd();
   const args = cmd.slice(1).concat(['--runtime', RUNTIME, '--ui-token', crypto.randomBytes(16).toString('hex'), '--host', 'electron',
-    '--ui-dir', path.join(V3, 'ui'), '--parent-pid', String(process.pid), '--watch-stdin']);
+    '--ui-dir', resDir('ui'), '--parent-pid', String(process.pid), '--watch-stdin']);
   if (CORE_PORT) args.push('--port', String(CORE_PORT));
   if (DATA_DIR) args.push('--data-dir', path.resolve(DATA_DIR));
   const env = Object.assign({}, process.env, { PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1', SNIFFDL_HOST: 'electron',
@@ -389,6 +397,7 @@ function buildTray() {
       { label: '乌龟模式', type: 'checkbox', checked: turtleOn, enabled: ready,
         click: (it) => rpc('sniffdl.turtle', !!it.checked).then(() => { turtleOn = !!it.checked; buildTray(); }).catch(() => refreshTurtle()) },
       { label: '从剪贴板导入', enabled: ready, click: importClipboard },
+      { label: '打开嗅探浏览器', click: () => openSniffBrowser() },
       { type: 'separator' },
       { label: petVis ? '隐藏大肥鱼' : '显示大肥鱼', enabled: !!petWin, click: () => showPet(!petVis) },
       { label: '切换 Q版 / 正常版', enabled: !!petWin, click: toggleChibi },
@@ -400,6 +409,57 @@ function buildTray() {
   } catch (e) { dlog('tray menu err ' + e); }
 }
 
+// ======================================================================= 嗅探浏览器（A17）
+// 目录：SNIFFDL_SNIFF_BROWSER_DIR → v3/sniff_browser（开发态 / 便携包）→ SniffDL/_internal/sniff_browser（PyInstaller onedir 冻结态）
+//      → resources/../../_internal/sniff_browser（pet_electron/electron.exe 的 resources 往上两级 = SniffDL/）。认 main.js+package.json。
+// 运行时：process.execPath（宿主自己的 Electron；冻结态 = SniffDL/pet_electron/electron.exe，带 default_app，能跑目录参数）。
+// 嗅探浏览器自带单实例锁（不带 --user-data 时）：重复点 → 新进程立刻退出、已开的窗口被拉到前台。
+// 测试：SNIFFDL_SNIFF_ARGS='["--user-data","/tmp/x"]' 追加参数（隔离数据目录）。
+const sniffProcs = new Set();
+function findSniffBrowser() {
+  const c = [];
+  if (process.env.SNIFFDL_SNIFF_BROWSER_DIR) c.push(path.resolve(process.env.SNIFFDL_SNIFF_BROWSER_DIR));
+  c.push(path.join(V3, 'sniff_browser'), path.join(V3, '_internal', 'sniff_browser'));
+  if (process.resourcesPath) c.push(path.join(process.resourcesPath, '..', '..', '_internal', 'sniff_browser'));
+  for (const d of c) if (fs.existsSync(path.join(d, 'main.js')) && fs.existsSync(path.join(d, 'package.json'))) return d;
+  return null;
+}
+function openSniffBrowser(url) {
+  const dir = findSniffBrowser();
+  if (!dir) {
+    dlog('sniff browser: 找不到 sniff_browser/');
+    notify('打不开嗅探浏览器', '程序目录里缺少 sniff_browser 文件夹，请重新解压完整的 SniffDL。');
+    return { ok: false, error: '找不到 sniff_browser 目录' };
+  }
+  const args = [dir];
+  if (app.commandLine.hasSwitch('no-sandbox')) args.push('--no-sandbox');
+  args.push('--runtime', RUNTIME);
+  if (url && /^https?:\/\//i.test(String(url))) args.push('--url', String(url));
+  try { const extra = JSON.parse(process.env.SNIFFDL_SNIFF_ARGS || '[]'); if (Array.isArray(extra)) args.push(...extra.map(String)); } catch (e) {}
+  const env = Object.assign({}, process.env);
+  delete env.ELECTRON_RUN_AS_NODE;
+  let p;
+  try { p = spawn(process.execPath, args, { cwd: dir, env, detached: true, stdio: 'ignore' }); }
+  catch (e) { dlog('sniff browser spawn err ' + e); notify('打不开嗅探浏览器', String(e.message || e)); return { ok: false, error: String(e.message || e) }; }
+  p.on('error', (e) => { dlog('sniff browser proc error ' + e); notify('打不开嗅探浏览器', String(e.message || e)); });
+  const t0 = Date.now();
+  p.on('exit', (code) => {
+    sniffProcs.delete(p);
+    dlog('sniff browser exit pid=' + p.pid + ' code=' + code);
+    // 2 秒内非零退出 = 起不来（单实例转交给已开窗口时退出码是 0）
+    if (code && Date.now() - t0 < 2000 && !quitting) notify('嗅探浏览器没能启动', '退出码 ' + code + '，详见 pet_electron.log');
+  });
+  p.unref();
+  sniffProcs.add(p);
+  dlog('sniff browser spawn pid=' + p.pid + ' dir=' + dir);
+  return { ok: true, pid: p.pid, dir };
+}
+try { globalThis.__sdlOpenSniffBrowser = openSniffBrowser; } catch (e) {}   // 给实测/冻结布局测试在主进程检查器里直接调
+function closeSniffBrowsers() {
+  for (const p of sniffProcs) { try { process.kill(p.pid); } catch (e) {} }
+  sniffProcs.clear();
+}
+
 async function quit() {
   if (quitting) return;
   quitting = true;
@@ -408,6 +468,7 @@ async function quit() {
   try { if (tray) { const t = tray; tray = null; t.destroy(); } } catch (e) {}
   try { if (mainWin && !mainWin.isDestroyed()) mainWin.hide(); } catch (e) {}
   try { if (petWin && !petWin.isDestroyed()) petWin.hide(); } catch (e) {}
+  closeSniffBrowsers();                                   // 内核要停了，嗅探浏览器留着也推不了任务：一起关
   await stopCore();
   dlog('bye');
   app.exit(0);
@@ -436,6 +497,7 @@ function registerHostIpc() {
     return r.filePath;
   });
   ipcMain.handle('host:notify', (e, title, body) => notify(title, body));
+  ipcMain.handle('host:openSniffBrowser', (e, url) => openSniffBrowser(url));
   ipcMain.on('host:show', showMain);
   ipcMain.on('host:quit', () => quit());
   ipcMain.on('host:progress', (e, p) => { try { if (mainWin) mainWin.setProgressBar(typeof p === 'number' && p >= 0 ? Math.min(1, p) : -1); } catch (x) {} });

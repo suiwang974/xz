@@ -235,8 +235,70 @@ _rel = [r for r, _w in _ps.REQUIRED_DATA]
 chk("REQUIRED_DATA 含 sniff_browser/main.js", "sniff_browser/main.js" in _rel)
 chk("REQUIRED_DATA 含 sniff_browser/preload.js 与 package.json", "sniff_browser/preload.js" in _rel and "sniff_browser/package.json" in _rel)
 _its = _ps.check_resources()
-chk("源码目录下嗅探浏览器 3 项资源检查全通过", all(i[1] if isinstance(i, (tuple, list)) else i.get("ok") for i in _its if "嗅探浏览器" in str(i)) and sum("嗅探浏览器" in str(i) for i in _its) == 3, _its)
+_in = [i for i in _its if "嗅探浏览器" in i["name"] and i["name"].endswith("在包内")]
+chk("源码目录下嗅探浏览器 3 项资源检查全通过", len(_in) == 3 and all(i["ok"] for i in _in), _its)
 chk("spec 把 sniff_browser 列入 datas 目录", "'sniff_browser'" in open(os.path.join(ROOT, "SniffDL.spec"), encoding="utf-8").read())
+
+# 15 计划 3：冻结布局下宿主能找到并启动嗅探浏览器（模拟 PyInstaller onedir：SniffDL/_internal/sniff_browser + pet_electron/）
+import json as _json  # noqa: E402
+_tmp = tempfile.mkdtemp(prefix="sdl_sbpack_")
+_app = os.path.join(_tmp, "SniffDL")
+_sb = os.path.join(_app, "_internal", "sniff_browser")
+shutil.copytree(os.path.join(ROOT, "sniff_browser"), _sb)
+_old = (getattr(sys, "frozen", None), sys.executable, os.environ.pop("SNIFFDL_SNIFF_BROWSER_DIR", None))
+sys.frozen, sys.executable = True, os.path.join(_app, "SniffDL.exe")
+try:
+    chk("冻结形态 app_dir = exe 所在目录", _ps.app_dir() == _app, _ps.app_dir())
+    _its = _ps.check_sniff_browser()
+    chk("冻结布局：在 _internal/sniff_browser 找到且 8 个文件齐（宿主同序查找）", _its[0]["ok"] and _its[0]["detail"] == _sb, _its[0])
+    chk("没有 pet_electron/electron → 只警告（fatal=False），不让 exe --selftest 判失败",
+        not _its[1]["ok"] and not _its[1]["fatal"] and _ps.summarize(_its)["ok"], _its[1])
+    os.makedirs(os.path.join(_app, "pet_electron"))
+    _rt = os.path.join(_app, "pet_electron", "electron.exe" if sys.platform == "win32" else "electron")
+    open(_rt, "w").close()
+    chk("有 pet_electron/electron → 运行时项 OK", _ps.check_sniff_browser()[1]["ok"], _ps.check_sniff_browser()[1])
+    os.remove(os.path.join(_sb, "lib", "classify.js"))
+    _i = _ps.check_sniff_browser()[0]
+    chk("缺 lib/classify.js → FAIL 且点名缺件", not _i["ok"] and "lib/classify.js" in _i["detail"], _i)
+    shutil.copy(os.path.join(ROOT, "sniff_browser", "lib", "classify.js"), os.path.join(_sb, "lib", "classify.js"))
+    _pj = os.path.join(_sb, "package.json")
+    _orig = open(_pj, encoding="utf-8").read()
+    open(_pj, "w", encoding="utf-8").write(_json.dumps({"name": "x", "main": "index.js"}))
+    _i = _ps.check_sniff_browser()[0]
+    chk("package.json main 不是 main.js → FAIL", not _i["ok"] and "index.js" in _i["detail"], _i)
+    open(_pj, "w", encoding="utf-8").write(_orig)
+    shutil.move(_sb, _sb + "_x")
+    _i = _ps.check_sniff_browser()[0]
+    chk("整个 sniff_browser 不在 → FAIL，列出查过的位置（含 _internal）", not _i["ok"] and "_internal" in _i["detail"], _i)
+    shutil.move(_sb + "_x", os.path.join(_app, "sniff_browser"))
+    _i = _ps.check_sniff_browser()[0]
+    chk("便携包形态（程序目录旁 sniff_browser/）也认", _i["ok"] and _i["detail"] == os.path.join(_app, "sniff_browser"), _i)
+finally:
+    if _old[0] is None:
+        del sys.frozen
+    else:
+        sys.frozen = _old[0]
+    sys.executable = _old[1]
+    if _old[2] is not None:
+        os.environ["SNIFFDL_SNIFF_BROWSER_DIR"] = _old[2]
+    shutil.rmtree(_tmp, ignore_errors=True)
+_host = open(os.path.join(ROOT, "pet_electron", "app", "main.js"), encoding="utf-8").read()
+_m = re.search(r"function findSniffBrowser\(\) \{(.*?)\n\}", _host, re.S)
+_body = _m.group(1) if _m else ""
+chk("宿主 findSniffBrowser 与 pack_selftest 同序（V3/sniff_browser → V3/_internal/sniff_browser）、用 process.execPath 拉起",
+    _body.find("path.join(V3, 'sniff_browser')") < _body.find("path.join(V3, '_internal', 'sniff_browser')") and _body.find("path.join(V3, 'sniff_browser')") >= 0
+    and "spawn(process.execPath" in _host, _body[:200])
+_sbmain = open(os.path.join(ROOT, "sniff_browser", "main.js"), encoding="utf-8").read()
+chk("嗅探浏览器在 _internal 下时程序目录取上一级（runtime.json/图标）", "'_internal' ? path.dirname(V3) : V3" in _sbmain)
+_sz = sum(os.path.getsize(os.path.join(dp, f)) for dp, _dn, fs in os.walk(os.path.join(ROOT, "sniff_browser")) for f in fs)
+chk("sniff_browser 目录纯脚本、无 node_modules（< 1 MB，打进 _internal 不占地方）",
+    _sz < 1024 * 1024 and not os.path.exists(os.path.join(ROOT, "sniff_browser", "node_modules")), _sz)
+
+_bat = open(os.path.join(ROOT, "sniff_browser", "启动嗅探浏览器.bat"), encoding="utf-8").read()
+chk("启动嗅探浏览器.bat 在 _internal 下取上一级程序目录（pet_electron、runtime.json 跟着走）",
+    '"_internal" set "APP=%HERE%..\\.."' in _bat and '"%APP%\\runtime.json"' in _bat and "%APP%\\pet_electron\\electron.exe" in _bat, _bat[-400:])
+_sh = open(os.path.join(ROOT, "sniff_browser", "start_sniff_browser.sh"), encoding="utf-8").read()
+chk("start_sniff_browser.sh 同样处理 _internal", '= "_internal" ] && APP=' in _sh and '"$APP/runtime.json"' in _sh, _sh[-300:])
 
 print("%d/%d" % (OK, OK + BAD))
 sys.exit(1 if BAD else 0)
