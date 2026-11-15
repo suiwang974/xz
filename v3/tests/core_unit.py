@@ -333,7 +333,49 @@ def t_path_traversal():
     check("safe_name 去掉路径分隔符与非法字符: %r" % n, not any(c in n for c in '/\\:*?'), n)
 
 
+def t_win_p3():
+    """Windows 实测（win-p3）：A11 完成任务按满额报进度；无头内核不拉桌宠；pet_bridge 拉 Electron 只当桌宠。"""
+    from core.engine import Engine
+    e = Engine.__new__(Engine)
+    v = Engine._view(e, {"gid": "p3a", "status": "complete", "totalLength": 8388608, "downloadedLength": 3932160,
+                         "uri": "http://x/a.bin", "name": "a.bin", "_kind": "file"})
+    check("A11 已完成任务 done 按满额报（aria2c 最后一次进度没赶上）", v["done"] == v["total"] == 8388608, v)
+    v = Engine._view(e, {"gid": "p3b", "status": "paused", "totalLength": 8388608, "downloadedLength": 3932160,
+                         "uri": "http://x/a.bin", "name": "a.bin", "_kind": "file"})
+    check("暂停任务 done 不被改写", v["done"] == 3932160, v)
+    import pet_bridge as PB
+    seen = []
+    orig_find, orig_popen = PB.find_electron, PB.subprocess.Popen
+    PB.find_electron = lambda me=None: ("/bin/true", "/tmp/app")
+    PB.subprocess.Popen = lambda cmd, **kw: seen.append(cmd) or None
+    try:
+        PB.PetBridge(port=6899)._spawn()
+    finally:
+        PB.find_electron, PB.subprocess.Popen = orig_find, orig_popen
+    check("pet_bridge 拉 Electron 带 --pet-only 1（不再冒出第二个完整 SniffDL）",
+          seen and "--pet-only" in seen[0] and seen[0][seen[0].index("--pet-only") + 1] == "1", seen)
+    mj = open(os.path.join(HERE, "pet_electron", "app", "main.js"), encoding="utf-8").read()
+    check("main.js pet-only 时不 startCore、不建主窗", "if (PET_ONLY) dlog(" in mj and "else startCore();" in mj
+          and "if (!PET_ONLY) createMain(" in mj)
+    calls = []
+    orig = PB.PetBridge
+    PB.PetBridge = lambda *a, **k: calls.append((a, k)) or (_ for _ in ()).throw(RuntimeError("should not spawn"))
+    try:
+        e2 = Engine.__new__(Engine)
+        e2.cfg, e2.host, e2._pet, e2.pet_live = {"pet_live": True}, "none", None, False
+        e2.log = lambda *a: None
+        old_env = {k: os.environ.pop(k, None) for k in ("SNIFFDL_PET_PORT", "SNIFFDL_PET_TOKEN")}
+        Engine._setup_pet(e2)
+        for k, val in old_env.items():
+            if val is not None:
+                os.environ[k] = val
+    finally:
+        PB.PetBridge = orig
+    check("无头内核（--host none）pet_live=开 也不拉桌宠进程", not calls and not e2.pet_live, calls)
+
+
 def main():
+    t_win_p3()
     t_path_traversal()
     t_token_auth()
     t_platform_util()

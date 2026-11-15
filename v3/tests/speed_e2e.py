@@ -46,6 +46,7 @@ def check(cond, what):
 
 # ------------------------------------------------------------------ 本地测试服务器
 class _QuietServer(ThreadingHTTPServer):
+    request_queue_size = 256      # 默认 listen 积压只有 5：一次并发 32 个连接会撞 SYN 重传（+1s），真实服务器不会这样
     def handle_error(self, request, client_address):
         pass      # 客户端取消/踢慢连接时的 reset 是预期行为
 
@@ -65,6 +66,9 @@ class Server:
         self.file_gets = 0
         self.sent = 0
         self.seen = []
+        self.n503 = 0
+        self.accepted = 0             # 被接受（非 503）的文件请求数
+        self.req_times = []           # 每个被接受请求到达的时刻（monotonic）
         srv = self
 
         class H(BaseHTTPRequestHandler):
@@ -97,12 +101,30 @@ class Server:
                     got = self.headers.get(k) or ""
                     if v not in got:
                         return self._simple(403)
+                ma = srv.cfg.get("max_active") or 0
                 with srv.lock:
-                    srv.file_gets += 1
-                    n = srv.file_gets
-                    srv.active += 1
-                    srv.max_active = max(srv.max_active, srv.active)
+                    busy = bool(ma) and srv.active >= ma
+                    if busy:
+                        srv.n503 += 1
+                    else:
+                        srv.file_gets += 1
+                        n = srv.file_gets
+                        srv.active += 1
+                        srv.accepted += 1
+                        srv.req_times.append(time.monotonic())
+                        srv.max_active = max(srv.max_active, srv.active)
+                if busy:
+                    # E 场景：并发满了直接 503 并关连接（与 wintest/bench/server.py 一致）
+                    self.send_response(503)
+                    self.send_header("Content-Length", "1")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                    self.close_connection = True
+                    return
                 try:
+                    if srv.cfg.get("latency"):
+                        time.sleep(srv.cfg["latency"])     # C 场景：每个请求首字节前固定延迟
                     self._serve(n)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
@@ -493,8 +515,174 @@ def case_errors(d):
         s.stop()
 
 
+# ------------------------------------------------------------------ 计划2（2026-11-14）
+def case_e503(d):
+    print("[e503] E 场景：24 MB，服务器最多 4 个并发传输（超出 503 并断开），每连接 2 MB/s")
+    size, rate, cap = 24 * MB, 2 * MB, 4
+    s = Server(size=size, rate=rate, max_active=cap)
+    try:
+        eng = FakeEng()
+        from sdl_speed import engine as SE
+        got = {}
+        orig = SE.DownloadTask._finalize
+
+        def fin(self, st):
+            got["stats"] = dict(self.stats)
+            got["target"] = self.target
+            return orig(self, st)
+        SE.DownloadTask._finalize = fin
+        try:
+            p, el = sdl(eng, s.base + "/f", d, "e.bin")
+        finally:
+            SE.DownloadTask._finalize = orig
+        stt = got.get("stats", {})
+        sp = mbps(size, el)
+        ideal = cap * rate / MB
+        check(sha_file(p) == s.sha, "E：sha256 一致")
+        check(s.n503 > 0, "E：服务器确实回过 503（%d 次）" % s.n503)
+        check(stt.get("ceiling") == cap, "E：学到的并发上限 = 服务器真实上限 %d（不再偏保守，实际 %s）" % (cap, stt.get("ceiling")))
+        check(sp >= 0.8 * ideal, "E：吞吐 ≥ 服务器允许带宽的 80%%（%.2f / %.2f MB/s）" % (sp, ideal))
+        check(stt.get("retire_503", 0) >= 1, "E：超出上限的连接吃 503 后直接退役（%s 条）" % stt.get("retire_503"))
+        # 已建连接不丢：被接受的请求数 ≈ 开局并发 + 窃取/试探，远少于「降→加→再被拒」来回撞墙
+        check(s.accepted <= 40, "E：被服务器接受的请求 %d ≤ 40（在传连接没被反复踢掉重建）" % s.accepted)
+        rec("e503", sdl_sec=round(el, 2), sdl_MBps=sp, ceiling=stt.get("ceiling"), server_503=s.n503,
+            accepted=s.accepted, retire_503=stt.get("retire_503"), retry_503=stt.get("retry_503"),
+            probe_up=stt.get("probe_up"))
+    finally:
+        s.stop()
+    s = Server(size=size, rate=rate, max_active=cap)
+    try:
+        r = run_aria2(s.base + "/f", d, "e2.bin")
+        if r:
+            ok = r["rc"] == 0 and r["path"] and sha_file(r["path"]) == s.sha
+            check(ok, "E：aria2c 对照完成且 sha 一致")
+            a2 = mbps(size, r["sec"])
+            rec("e503", aria2_sec=r["sec"], aria2_MBps=a2)
+            check(RESULTS["e503"]["sdl_MBps"] >= 0.97 * a2, "E：SniffDL 不低于 aria2 -x16（%.2f vs %.2f MB/s）" % (
+                RESULTS["e503"]["sdl_MBps"], a2))
+    finally:
+        s.stop()
+    print("   ", RESULTS.get("e503"))
+
+
+def case_latency(d):
+    print("[latency] C 场景：32 MB，每请求首字节 +200 ms，每连接 4 MB/s：首包并行 + 高延迟加路 + 少发请求")
+    size = 32 * MB
+    s = Server(size=size, rate=4 * MB, latency=0.2)
+    try:
+        eng = FakeEng()
+        from sdl_speed import engine as SE
+        got = {}
+        orig = SE.DownloadTask._finalize
+
+        def fin(self, st):
+            got["stats"] = dict(self.stats)
+            return orig(self, st)
+        SE.DownloadTask._finalize = fin
+        t0 = time.monotonic()
+        try:
+            p, el = sdl(eng, s.base + "/f", d, "c.bin")
+        finally:
+            SE.DownloadTask._finalize = orig
+        stt = got.get("stats", {})
+        check(sha_file(p) == s.sha, "C：sha256 一致")
+        n0 = stt.get("presplit") or 0
+        check(n0 >= 16, "C：总长一到手就按开局路数等分（presplit=%s ≥ 16）" % n0)
+        check(stt.get("hi_latency") == 1 and n0 == 32, "C：探测首包 ≥100ms 判为高延迟，开局 16→32 路（实际 %s 路）" % n0)
+        ts = sorted(t - t0 for t in s.req_times)
+        gap = (ts[1] - ts[0]) if len(ts) > 1 else 9.0
+        burst = sum(1 for t in ts[1:] if t <= ts[1] + 0.25) if len(ts) > 1 else 0
+        # 探测请求本身即第 0 片：它的响应头（+200ms）一到，其余 15 片立刻同时发出
+        # （原先先白等一个 TICK≈250ms，再让新连接一个个从第 0 片身上切）
+        check(gap <= 0.32, "C：第 2 个请求紧跟探测响应头发出（间隔 %.0f ms ≤ 320 = 首包 200 + 余量）" % (gap * 1000))
+        check(burst >= n0 - 1, "C：其余 %d 片在 250ms（约一个首包）内全部发出（实际 %d 个）" % (n0 - 1, burst))
+        check(s.accepted <= n0 + 8, "C：总请求数 %d ≤ 开局 %d + 8（高延迟下不做得不偿失的窃取）" % (s.accepted, n0))
+        rec("latency", sdl_sec=round(el, 2), sdl_MBps=mbps(size, el), requests=s.accepted, burst=burst,
+            ttfb_ms=stt.get("ttfb_ms"), steals=stt.get("steals"))
+    finally:
+        s.stop()
+    s = Server(size=size, rate=4 * MB, latency=0.2)
+    try:
+        r = run_aria2(s.base + "/f", d, "c2.bin")
+        if r:
+            check(r["rc"] == 0 and r["path"] and sha_file(r["path"]) == s.sha, "C：aria2c 对照完成且 sha 一致")
+            a2 = mbps(size, r["sec"])
+            rec("latency", aria2_sec=r["sec"], aria2_MBps=a2, aria2_requests=s.accepted)
+            check(RESULTS["latency"]["sdl_MBps"] >= 0.97 * a2, "C：SniffDL 不低于 aria2 -x16（%.2f vs %.2f MB/s）" % (
+                RESULTS["latency"]["sdl_MBps"], a2))
+    finally:
+        s.stop()
+    print("   ", RESULTS.get("latency"))
+
+
+def case_smallfiles(d):
+    print("[smallfiles] D 场景：小文件（200 KB）——直读快路径 + 连接复用 + 流水线预取")
+    from sdl_speed import engine as SE, backends as SB
+    n = 40
+    s = Server(size=200 * 1024, latency=0.03)
+    try:
+        eng = FakeEng()
+        urls = [s.base + "/f?i=%d" % i for i in range(n)]
+        hdr = {"User-Agent": "e2e"}
+        # 1) 顺序下载、不预取
+        SB._POOL.clear()
+        t0 = time.monotonic()
+        for i, u in enumerate(urls):
+            SP.run_http(eng, u, d, "n%03d.bin" % i, dict(hdr), task={})
+        plain = time.monotonic() - t0
+        req_plain = s.accepted
+        # 2) 顺序下载、每开始一个就预取下一个（调度器流水线接线后的效果）
+        t0 = time.monotonic()
+        stats = []
+        orig = SE.DownloadTask._finalize
+
+        def fin(self, st):
+            stats.append(dict(self.stats))
+            return orig(self, st)
+        SE.DownloadTask._finalize = fin
+        try:
+            for i, u in enumerate(urls):
+                if i + 1 < n:
+                    SP.prefetch(eng, urls[i + 1], dict(hdr))
+                SP.run_http(eng, u, d, "p%03d.bin" % i, dict(hdr), task={})
+        finally:
+            SE.DownloadTask._finalize = orig
+        piped = time.monotonic() - t0
+        req_piped = s.accepted - req_plain
+        ok = all(sha_file(os.path.join(d, "p%03d.bin" % i)) == s.sha for i in range(n)) and \
+            all(sha_file(os.path.join(d, "n%03d.bin" % i)) == s.sha for i in range(n))
+        check(ok, "D：%d×2 个小文件 sha256 全部一致" % n)
+        check(req_plain == n and req_piped == n, "D：每个小文件只发 1 个请求（不预取 %d / 预取 %d，均应 = %d）" % (
+            req_plain, req_piped, n))
+        check(sum(1 for x in stats if x.get("prefetched")) >= n - 1,
+              "D：后 %d 个文件都接过了预取的第 0 片（实际 %d）" % (n - 1, sum(1 for x in stats if x.get("prefetched"))))
+        check(all(x.get("inline") for x in stats), "D：小文件走控制线程直读（不起 worker 线程）")
+        check(piped < 0.75 * plain, "D：流水线预取把 %d 个文件顺序下载从 %.2fs 降到 %.2fs（<75%%）" % (n, plain, piped))
+        check(SB.pool_stats()["reused"] >= n, "D：连接复用（空闲池命中 %d 次）" % SB.pool_stats()["reused"])
+        rec("smallfiles", plain_sec=round(plain, 3), piped_sec=round(piped, 3), files=n)
+    finally:
+        s.stop()
+    # 3) 过期的预取不被误用：关掉、重发，文件照样对
+    s = Server(size=100 * 1024)
+    try:
+        eng = FakeEng()
+        old = SE.PREFETCH_TTL
+        SE.PREFETCH_TTL = 0.2
+        try:
+            SP.prefetch(eng, s.base + "/f", {"User-Agent": "e2e"})
+            time.sleep(0.6)
+            p = SP.run_http(eng, s.base + "/f", d, "stale.bin", {"User-Agent": "e2e"}, task={})
+        finally:
+            SE.PREFETCH_TTL = old
+        check(sha_file(p) == s.sha and s.accepted == 2, "D：过期预取被丢弃并重发（服务器共 %d 个请求 = 2），文件正确" % s.accepted)
+    finally:
+        s.stop()
+    print("   ", RESULTS.get("smallfiles"))
+
+
 CASES = {"perconn": case_perconn, "slow": case_slow, "resume": case_resume, "norange": case_norange,
-         "redirect": case_redirect, "limit": case_limit, "cancel": case_cancel, "errors": case_errors}
+         "redirect": case_redirect, "limit": case_limit, "cancel": case_cancel, "errors": case_errors,
+         "e503": case_e503, "latency": case_latency, "smallfiles": case_smallfiles}
 NO_ARIA2 = False
 
 

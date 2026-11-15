@@ -19,7 +19,7 @@ env:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       WINTEST_OUT: ${{ github.workspace }}\wintest_out
     defaults:
@@ -116,6 +116,31 @@ jobs:
       - name: 7 extension in Edge / Chrome
         continue-on-error: true
         run: python wintest/run.py win_ext python wintest/win_ext_test.py
+
+      - name: 7b sniff_browser_unit (嗅探浏览器分类/分组纯函数)
+        continue-on-error: true
+        run: python wintest/run.py sniff_browser_unit node v3/tests/sniff_browser_unit.js
+
+      - name: 7c sniff_browser (清单 24：真 Electron 嗅探浏览器 + 真内核 + 推送下载 sha256)
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          SDL_E2E_DATA: ${{ runner.temp }}\sdlv3_sniffbr
+        run: |
+          python wintest/run.py sniff_browser python v3/tests/sniff_browser_test.py
+          New-Item -ItemType Directory -Force "$env:WINTEST_OUT\host_shots" | Out-Null
+          Copy-Item v3/docs/host_shots/sniff_browser_*.png "$env:WINTEST_OUT\host_shots" -ErrorAction SilentlyContinue
+
+      - name: 7d header_latin1 (清单 26：非 latin-1 请求头)
+        continue-on-error: true
+        run: python wintest/run.py header_latin1 python v3/tests/header_latin1_test.py
+
+      - name: 7e speed_e2e (清单 25：sdl 与 aria2c -x16 同机对比)
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          ARIA2C: ${{ env.SNIFFDL_ARIA2C }}
+        run: python wintest/run.py speed_e2e python v3/tests/speed_e2e.py --out "$env:WINTEST_OUT\speed_e2e.json"
 
       - name: 8 edit video
         if: always()

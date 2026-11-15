@@ -74,7 +74,8 @@ hiddenimports += ['pystray', 'pystray._win32', 'pystray._util.win32_guids']
 
 # 实时桌宠 + webview 界面 + 大肥鱼素材 + 实时后端脚本：纳入打包
 # ui = 内核自带网页界面（sniffdl_core --ui-dir 默认）；extension = 浏览器扩展（设置页「安装扩展」指向包内这份）
-for _d in ['live2d', 'ui_web', 'assets', 'ui', 'extension']:
+# sniff_browser = 嗅探浏览器（独立 Electron 入口，78K 纯脚本；目录不存在就跳过）
+for _d in ['live2d', 'ui_web', 'assets', 'ui', 'extension', 'sniff_browser']:
     _p = _os.path.join(_spec_dir, _d)
     if _os.path.isdir(_p):
         datas += [(_p, _d)]

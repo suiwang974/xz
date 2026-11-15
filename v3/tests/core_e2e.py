@@ -998,6 +998,8 @@ def g_ytclean():
     """yt-dlp 任务（无后缀视频直链 → 交给 yt-dlp 通用提取器，再经 aria2c 外部下载器）删除时按 cancel_cleanup 清理：
     半成品在 .snifftmp/<key>/ 下（.part、.part.aria2）。"""
     cases = [("always", None, True), ("never", None, False), ("ask", True, True), ("ask", False, False)]
+    shutil.rmtree(OUT, ignore_errors=True)  # 隔离：不受前面各组遗留成品影响
+    os.makedirs(OUT, exist_ok=True)
     for pol, a3, cleaned in cases:
         base_settings()
         setv(cancel_cleanup=pol)

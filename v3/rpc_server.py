@@ -53,6 +53,27 @@ WS_NOTIFICATIONS = ["aria2.onDownloadStart", "aria2.onDownloadPause", "aria2.onD
                     "aria2.onDownloadComplete", "aria2.onDownloadError", "aria2.onBtDownloadComplete"]
 
 
+def _page_args(params):
+    """tellWaiting/tellStopped 的 offset、num：非整数或 num<0 报 -32602；offset 负数按 aria2 从尾部算。"""
+    try:
+        off = int(params[0]) if params else 0
+        num = int(params[1]) if len(params) > 1 else 1024
+        if isinstance(params[0] if params else 0, (list, dict, bool)) or \
+           isinstance(params[1] if len(params) > 1 else 0, (list, dict, bool)):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise RpcError(-32602, "offset/num 必须是整数")
+    if num < 0:
+        raise RpcError(-32602, "num 不能为负")
+    return off, num
+
+
+def _slice_page(lst, off, num):
+    if off < 0:
+        off = max(0, len(lst) + off)
+    return lst[off:off + num]
+
+
 def parse_size(v):
     """aria2 尺寸写法 → 字节：'1M' / '500K' / '1048576' / '1.5m' / '0'；K=1024，M=1024²，G=1024³。非法抛 ValueError。"""
     if isinstance(v, bool):
@@ -64,6 +85,8 @@ def parse_size(v):
         if not m:
             raise ValueError("bad size: %r" % (v,))
         n = float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m.group(2).lower()]
+    if n != n or n in (float("inf"), float("-inf")):
+        raise ValueError("bad size")
     if n < 0:
         raise ValueError("negative size")
     return int(n)
@@ -600,6 +623,9 @@ class RpcServer:
         if method == "aria2.addUri":
             uris = params[0] if params else []
             uri = uris[0] if isinstance(uris, (list, tuple)) and uris else (uris if isinstance(uris, str) else "")
+            if not isinstance(uri, str):
+                raise RpcError(-32602, "URI must be a string")
+            uri = uri.strip()
             if not uri:
                 raise RpcError(-32602, "No URI to download")
             options = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
@@ -610,6 +636,8 @@ class RpcServer:
             if method == "aria2.addMetalink":
                 raise RpcError(1, "SniffDL 暂不支持 Metalink")
             raw = params[0] if params else ""
+            if not isinstance(raw, str) or not raw.strip():
+                raise RpcError(-32602, "torrent 必须是非空 base64 字符串")
             options = {}
             for x in params[1:]:
                 if isinstance(x, dict):
@@ -659,6 +687,8 @@ class RpcServer:
             # 绝大多数 aria2 前端（AriaNg / Motrix 插件 / 脚本「查看下载任务」）靠它盯单个任务
             gid = str(params[0]) if params else ""
             keys = params[1] if len(params) > 1 and isinstance(params[1], list) else None
+            if keys is not None:
+                keys = [k for k in keys if isinstance(k, str)]
             t = b.rpc_struct(gid)
             if t is None:
                 if gid in self._recent:
@@ -725,18 +755,16 @@ class RpcServer:
         if method == "aria2.tellActive":
             return [_norm_struct(t) for t in b.rpc_list({"active"})]
         if method == "aria2.tellWaiting":
-            off = int(params[0]) if params else 0
-            num = int(params[1]) if len(params) > 1 else 1024
+            off, num = _page_args(params)
             lst = [_norm_struct(t) for t in b.rpc_list({"waiting"})]
-            return lst[off:off + num]
+            return _slice_page(lst, off, num)
         if method == "aria2.tellStopped":
-            off = int(params[0]) if params else 0
-            num = int(params[1]) if len(params) > 1 else 1024
+            off, num = _page_args(params)
             # aria2 的 "stopped" = 暂停 + 完成 + 失败。记忆系统重启后把待恢复任务标成
             # paused，若这里不含 paused，重启恢复出来的队列就在界面上凭空消失。
             lst = [_norm_struct(t) for t in
                    b.rpc_list({ST_COMPLETE, ST_ERROR, ST_PAUSED})]
-            return lst[off:off + num]
+            return _slice_page(lst, off, num)
 
         if method == "aria2.getDownloadResult":
             gid = str(params[0]) if params else ""
@@ -776,7 +804,9 @@ class RpcServer:
                     "uploadSpeed": _sum(act, "uploadSpeed") or "0",
                     "totalDownloadLength": "0", "totalUploadLength": "0"}
         if method == "aria2.changeGlobalOption":
-            o = params[0] if params and isinstance(params[0], dict) else {}
+            if params and not isinstance(params[0], dict):
+                raise RpcError(-32602, "options must be an object")
+            o = params[0] if params else {}
             try:
                 if hasattr(b, "rpc_change_global_option"):
                     b.rpc_change_global_option(o)
@@ -784,7 +814,9 @@ class RpcServer:
                 raise RpcError(1, "bad option: %s" % e)
             return "OK"
         if method == "aria2.changeOption":
-            o = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
+            if len(params) > 1 and not isinstance(params[1], dict):
+                raise RpcError(-32602, "options must be an object")
+            o = params[1] if len(params) > 1 else {}
             if hasattr(b, "rpc_change_option"):
                 try:
                     ok = b.rpc_change_option(str(params[0]) if params else "", o)

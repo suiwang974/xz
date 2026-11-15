@@ -32,10 +32,32 @@ def clean_headers(headers):
     for k, v in items:
         if k is None or v is None or v == "":
             continue
-        if str(k).strip().lower() in ENGINE_HEADERS:
+        k = k.decode("latin-1") if isinstance(k, bytes) else str(k)
+        k = k.strip()
+        if not k or k.lower() in ENGINE_HEADERS:
             continue
-        out[str(k).strip()] = str(v)
+        if any(c in k for c in "\r\n:") or " " in k:
+            raise ValueError("请求头名称「%s」含换行、冒号或空格，HTTP 不支持，请检查" % k.replace("\r", "").replace("\n", ""))
+        try:
+            k.encode("ascii")
+        except UnicodeEncodeError:
+            raise ValueError("请求头名称「%s」含中文或非 ASCII 字符，HTTP 不支持，请改成英文名称" % k)
+        out[k] = hdr_value_safe(v)
     return out
+
+
+def hdr_value_safe(v):
+    """请求头值须 latin-1；含中文等字符时只百分号编码非 ASCII 部分（保留已有 %XX），
+    不让底层抛出 UnicodeEncodeError 内部错误。"""
+    if isinstance(v, bytes):
+        v = v.decode("latin-1")
+    v = str(v).replace("\r", " ").replace("\n", " ").replace("\x00", "")  # 防头注入
+    try:
+        v.encode("latin-1")
+        return v
+    except UnicodeEncodeError:
+        from urllib.parse import quote
+        return quote(v, safe="/:@&=+$,;?#%[]!*'()~ ", errors="replace")
 
 
 def _hget(h, name):

@@ -1,0 +1,8 @@
+{
+  "name": "sniffdl-sniff-browser",
+  "productName": "SniffDL 嗅探浏览器",
+  "version": "3.0.0",
+  "description": "SniffDL v3 内置嗅探浏览器（A17）：地址栏 + 页面 + 嗅探资源面板，一键推送 SniffDL 内核",
+  "main": "main.js",
+  "private": true
+}

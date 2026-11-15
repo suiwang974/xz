@@ -373,20 +373,16 @@ def run_http(eng, url, outdir, name, headers, prog=None, cancel=None, conn=None,
         try:
             meth = str((task or {}).get("method") or "GET").upper()
             body = (task or {}).get("post_data") if meth != "GET" else None
-            dt = SPEED.start(url, headers, path, _cb, proxies=proxies, verify=False, profile=profile,
-                             stall_timeout=stall_timeout, limiter=lim, tmp_suffix=TMP_SUFFIX,
-                             side_suffix=SIDE_SUFFIX, trust_env=trust_env, method=meth, data=body,
-                             **({"max_probe_retries": 2} if meth != "GET" else {}))   # POST 非幂等：少重试
-            while not dt._done_evt.wait(0.05):   # 50ms 轮询取消：太慢的话限速桶看到取消就放行，这段时间分片会不限速狂下
-                c = False
-                try:
-                    c = cancel()
-                except Exception:
-                    c = False
-                if c:
-                    dt.cancel()           # 保留 .sdl/.sdlpart
-                    _log(eng, "[直链] 动态分片已暂停/取消，进度保留（%s）" % name[:60])
-                    raise abort_exc()()
+            dt = SPEED.DownloadTask(url, headers, path, _cb, proxies=proxies, verify=False, profile=profile,
+                                    stall_timeout=stall_timeout, limiter=lim, tmp_suffix=TMP_SUFFIX,
+                                    side_suffix=SIDE_SUFFIX, trust_env=trust_env, method=meth, data=body,
+                                    **({"max_probe_retries": 2} if meth != "GET" else {}))   # POST 非幂等：少重试
+            # 计划2：控制逻辑直接跑在本线程（不再另起控制线程 + 50ms 轮询）；引擎自己每 ≤50ms 轮询 cancel，
+            # 取消时与 dt.cancel() 同效果（.sdl/.sdlpart 保留）。大量小文件时每个文件少一次线程切换。
+            dt.run(cancel=cancel)
+            if dt.state == "cancelled":
+                _log(eng, "[直链] 动态分片已暂停/取消，进度保留（%s）" % name[:60])
+                raise abort_exc()()
             res = dt.result()
             if task is not None and getattr(dt, "cdisp", ""):
                 task["_cdisp"] = dt.cdisp
@@ -435,6 +431,28 @@ def run_http(eng, url, outdir, name, headers, prog=None, cancel=None, conn=None,
     return res
 
 
+def prefetch(eng, url, headers, task=None):
+    """计划2 多文件流水线：调度器开始某个直链任务时，对队列里「下一个」直链调一次本函数，
+    sdl_speed 就在后台先发出它的第 0 片请求（= 探测请求，不另发 HEAD）；稍后对同一 URL+请求头 调
+    run_http 时直接接过这个响应，省一个首包往返。10 秒没人接自动关掉。POST/本引擎关闭时什么也不做。
+    返回 True 表示已发出。（engine.py 调度器接线见 docs/跨包请求.md「计划2 流水线预取」）"""
+    if SPEED is None or not enabled(eng) or not hasattr(SPEED, "prefetch"):
+        return False
+    if str((task or {}).get("method") or "GET").upper() != "GET":
+        return False
+    path_hint = (task or {}).get("_sdl_path")
+    if path_hint and os.path.exists(path_hint + SIDE_SUFFIX):
+        return False                  # 有续传进度：探测要从断点发，预取的 0- 用不上
+    try:
+        proxies, trust_env = _proxy_for(url)
+    except Fallback:
+        return False
+    try:
+        return bool(SPEED.prefetch(url, headers or {}, proxies=proxies, verify=False, trust_env=trust_env))
+    except Exception:
+        return False
+
+
 # ------------------------------------------------------------------ run_direct：整条直链任务
 def parse_cdisp(h):
     """Content-Disposition → 文件名（filename*=UTF-8''xx 优先，其次 filename=）；没有返回空串。"""
@@ -443,7 +461,7 @@ def parse_cdisp(h):
     m = re.search(r"filename\*\s*=\s*([^\';]*)\'[^\']*\'([^;]+)", h, re.I)
     if m:
         try:
-            return unquote(m.group(2).strip().strip('"'), encoding=(m.group(1).strip() or "utf-8"))
+            return os.path.basename(unquote(m.group(2).strip().strip('"'), encoding=(m.group(1).strip() or "utf-8")).replace("\\", "/"))
         except Exception:
             pass
     m = re.search(r'filename\s*=\s*"((?:[^"\\]|\\.)*)"', h, re.I) or re.search(r"filename\s*=\s*([^;]+)", h, re.I)

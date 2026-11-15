@@ -2030,6 +2030,9 @@ class Engine(V.App):
         st = t.get("status") or "waiting"
         total = int(t.get("totalLength") or 0)
         done = int(t.get("downloadedLength") or 0)
+        if st == "complete" and total > done:
+            # Windows 实测 A11：aria2c 直链完成时最后一次进度轮询没赶上，界面显示「完成」却停在 3.9/8 MB。已完成就按满额报
+            done = total
         spd = int(t.get("downloadSpeed") or 0) if st == "active" else 0
         th = t.get("thread")
         running = bool(th is not None and th.is_alive())

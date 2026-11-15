@@ -76,6 +76,25 @@ def main():
         mc = R("system.multicall", [[{"methodName":"aria2.getVersion","params":[]},{"methodName":"aria2.getGlobalStat","params":[]}]])
         r = mc.get("result")
         check("system.multicall 返回两个结果", isinstance(r, list) and len(r) == 2, mc)
+        # 边界：并发推送、大 header、坏参数
+        uri = ["http://127.0.0.1:%d/f16.bin" % E.FPORT[0]]
+        res = []
+        def push(i):
+            res.append(R("aria2.addUri", [[uri[0] + "?i=%d" % i], {"dir": E.OUT, "out": "conc%d.bin" % i}]))
+        ths = [threading.Thread(target=push, args=(i,)) for i in range(8)]
+        [t.start() for t in ths]; [t.join(30) for t in ths]
+        gids = [x.get("result") for x in res]
+        check("并发 8 路 addUri 全部返回 gid", len(res) == 8 and all(isinstance(g, str) and len(g) == 16 for g in gids), res[:2])
+        check("并发 addUri 的 gid 互不重复", len(set(gids)) == 8, gids)
+        big = R("aria2.addUri", [uri, {"dir": E.OUT, "out": "bighdr.bin", "header": ["X-Big: " + "a" * 16000]}])
+        check("16KB 大 header 不让内核崩溃(返回 result 或 error 对象)", ("result" in big) or ("error" in big), str(big)[:100])
+        check("大 header 之后内核仍响应", bool(R("aria2.getVersion", []).get("result")))
+        bp = R("aria2.addUri", [])
+        check("addUri 缺参数返回 error 对象", "error" in bp, bp)
+        bp2 = R("aria2.addUri", [12345])
+        check("addUri 参数类型错返回 error 对象", "error" in bp2, bp2)
+        cnt = R("aria2.tellWaiting", [0, 1000]).get("result")
+        check("tellWaiting 大 num 不报错", isinstance(cnt, list), cnt)
     finally:
         core.terminate()
     return 0

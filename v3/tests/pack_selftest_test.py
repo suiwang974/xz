@@ -18,6 +18,10 @@ import pack_selftest as PS  # noqa: E402
 import exe_ci_check as XC  # noqa: E402
 
 OK = BAD = 0
+# 端到端项要一个能跑的 aria2c：沙箱约定在 speed/tools（同 core_unit 的 PATH 约定），PATH 里没有就补上
+_SANDBOX_ARIA2 = "/workspace/work/sdl/speed/tools"
+if not shutil.which("aria2c") and os.path.isfile(os.path.join(_SANDBOX_ARIA2, "aria2c")):
+    os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + _SANDBOX_ARIA2
 
 
 def chk(name, cond, detail=""):
@@ -224,6 +228,15 @@ chk("exe_ci_check 源码代跑全过（退出 0）", r.returncode == 0, r.stdout
 chk("step summary 含目录大小 + 冷启动 READY 耗时 + sha256 结果",
     "目录大小" in md and re.search(r"冷启动到 READY.*\| [\d.]+s \|", md) and "真实下载 + sha256 | 通过" in md, md[:600])
 shutil.rmtree(co, ignore_errors=True)
+
+# 14 嗅探浏览器随包检查（A3）
+import pack_selftest as _ps
+_rel = [r for r, _w in _ps.REQUIRED_DATA]
+chk("REQUIRED_DATA 含 sniff_browser/main.js", "sniff_browser/main.js" in _rel)
+chk("REQUIRED_DATA 含 sniff_browser/preload.js 与 package.json", "sniff_browser/preload.js" in _rel and "sniff_browser/package.json" in _rel)
+_its = _ps.check_resources()
+chk("源码目录下嗅探浏览器 3 项资源检查全通过", all(i[1] if isinstance(i, (tuple, list)) else i.get("ok") for i in _its if "嗅探浏览器" in str(i)) and sum("嗅探浏览器" in str(i) for i in _its) == 3, _its)
+chk("spec 把 sniff_browser 列入 datas 目录", "'sniff_browser'" in open(os.path.join(ROOT, "SniffDL.spec"), encoding="utf-8").read())
 
 print("%d/%d" % (OK, OK + BAD))
 sys.exit(1 if BAD else 0)

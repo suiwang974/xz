@@ -90,12 +90,16 @@ def apply_template(tpl, name, url="", category="", now=None):
     out = _UNSAFE.sub("_", out).strip(" .") or stem or "download"
     if ext and "{ext}" not in tpl:
         out += "." + ext
-    return out[:200]
+    if len(out) > 200:
+        e = os.path.splitext(out)[1]
+        e = e if 1 < len(e) <= 13 else ""
+        out = out[:200 - len(e)] + e
+    return out
 
 
 def unique_path(path):
     """重命名策略：a.zip → a (1).zip → a (2).zip …（同时避开 .part/.aria2 残留占位）。"""
-    if not os.path.exists(path):
+    if not any(os.path.exists(path + x) for x in ("", ".part", ".aria2")):
         return path
     d, base = os.path.split(path)
     stem, ext = os.path.splitext(base)

@@ -4,16 +4,24 @@ import threading
 import time
 
 
+def _clean_rate(rate):
+    try:
+        r = float(rate or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return r if r > 0 and r != float("inf") else 0.0
+
+
 class TokenBucket:
     def __init__(self, rate=0):
-        self.rate = float(rate or 0)
+        self.rate = _clean_rate(rate)
         self._tokens = 0.0
         self._t = time.monotonic()
         self._lock = threading.Lock()
 
     def set_rate(self, rate):
         with self._lock:
-            self.rate = float(rate or 0)
+            self.rate = _clean_rate(rate)
             self._tokens = min(self._tokens, self.rate)
 
     def consume(self, n, cancel=None):

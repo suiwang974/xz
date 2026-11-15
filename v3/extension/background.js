@@ -1281,7 +1281,7 @@ function sniffClassify(url, ct) {
   ct = String(ct || "").split(";")[0].trim().toLowerCase();
   if (/^image\//.test(ct) || /^(text|font)\//.test(ct) || /javascript|json|css|html/.test(ct)) return "";
   let path = "";
-  try { path = new URL(url).pathname + (new URL(url).search || ""); } catch (e) { return ""; }
+  try { const u = new URL(url); if (u.protocol !== "http:" && u.protocol !== "https:") return ""; path = u.pathname + (u.search || ""); } catch (e) { return ""; }
   const m = path.match(SNIFF_EXT);
   if (/mpegurl/.test(ct) || (m && m[1].toLowerCase() === "m3u8")) return "m3u8";
   if (/dash\+xml/.test(ct) || (m && m[1].toLowerCase() === "mpd")) return "mpd";

@@ -1325,22 +1325,29 @@ def resolve_js_runtime(cfg=None):
 
 
 def fmt_duration(sec):
-    if not sec:
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError, OverflowError):
         return "-"
-    sec = int(sec)
+    if sec <= 0:
+        return "-"
     h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def fmt_size(n):
-    if not n:
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
         return "-"
-    n = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
-            return f"{n:.1f} {unit}"
+    if not n > 0 or n == float("inf"):
+        return "-"
+    units = ("B", "KB", "MB", "GB", "TB")
+    i = 0
+    while i < len(units) - 1 and round(n, 1) >= 1024:
         n /= 1024
-    return f"{n:.1f} PB"
+        i += 1
+    return f"{n:.1f} {units[i]}" if i < len(units) - 1 or n < 1024 else f"{n / 1024:.1f} PB"
 
 
 # 文件名净化（借鉴 Motrix filename-template 插件思路）：

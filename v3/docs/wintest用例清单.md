@@ -22,3 +22,6 @@
 21. POST 接管补强（11-14 新增）：带 Cookie/Referer 的 POST、308 重定向后仍 POST、Content-Disposition 引号含分号/inline filename*。对应 tests/post_e2e.py hdr 组。
 22. 计划任务真触发（11-14 新增）：计划队列窗口外不开工、开启自动下载、关闭暂停、再开续完 sha 一致。对应 tests/resume_edge_e2e.py sched 组。
 23. 嗅探分类与去重（11-14 新增）：m3u8/mpd/视频/音频分类，图片/json 不误收，同地址只记一条。对应 tests/ext_sniff_classify.py。
+24. 嗅探浏览器（11-15 新增）：独立 Electron 入口启动，打开页面能嗅到 m3u8/mp4 并一键推送内核；托盘菜单与设置页入口可打开。对应 tests/sniff_browser_test.py、sniff_browser_unit.js（Windows 上用 sniff_browser/启动嗅探浏览器.bat 复跑）。
+25. 速度对比（11-15 新增）：同机同文件 sdl 与 aria2c -x16 对比，高延迟、小文件、慢连接场景 sdl 不低于 aria2。对应 tests/speed_e2e.py。
+26. 非 latin-1 请求头（11-15 新增）：中文 UA/头值被百分号编码、含 CRLF/NUL 被清洗，不报「下载引擎内部错误」。对应 tests/header_latin1_test.py。

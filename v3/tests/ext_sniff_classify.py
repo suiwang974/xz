@@ -27,6 +27,9 @@ CASES = [
     ("http://h/x", "video/webm; codecs=vp9", "video"), ("http://h/a.png", "image/png", ""), ("http://h/a.mp4", "image/jpeg", ""),
     ("http://h/a.js", "application/javascript", ""), ("http://h/a.json", "application/json", ""), ("http://h/", "text/html", ""),
     ("not a url", "", ""), ("http://h/a.mp4", "text/plain", ""),
+    ("https://h/a.mp4", "", "video"), ("https://h/a.M3U8?x=1", "", "m3u8"), ("https://h/x", "application/x-mpegURL", "m3u8"),
+    ("blob:http://h/uuid.mp4", "", ""), ("data:video/mp4;base64,AAAA", "", ""), ("ftp://h/a.mp4", "", ""),
+    ("chrome-extension://abc/a.mp4", "video/mp4", ""),
 ]
 
 

@@ -11,7 +11,7 @@ import re
 
 MAX_ITEMS = 5000
 _RANGE = re.compile(r"\[(\d+)-(\d+)(?::(\d+))?\]|\[([a-zA-Z])-([a-zA-Z])\]")
-_URL_RE = re.compile(r"(?:https?|ftp)://[^\s\"'<>]+|magnet:\?[^\s\"'<>]+", re.I)
+_URL_RE = re.compile(r"(?:https?|ftp)://[^\s\"'<>，。、；：！？）】》」』“”‘’]+|magnet:\?[^\s\"'<>，。、；：！？）】》」』“”‘’]+", re.I)
 
 
 def has_pattern(url):
@@ -49,7 +49,7 @@ def expand_one(url, limit=MAX_ITEMS):
 
 def extract_urls(text):
     from . import linkdecode as LD
-    out = [u.rstrip(").,;，。、") for u in _URL_RE.findall(text or "")]
+    out = [u.rstrip(").,;!?，。、") for u in _URL_RE.findall(text or "")]
     for m in re.findall(r"(?:thunder|flashget|qqdl)://[A-Za-z0-9+/=_%-]+", text or "", re.I):
         d = LD.decode(m)
         if d != m:
@@ -67,11 +67,11 @@ def expand_text(text, limit=MAX_ITEMS):
         cands.extend(found if found else ([ln] if has_pattern(ln) else []))
     truncated = False
     for c in cands:
-        for u in expand_one(c, limit):
-            if u not in seen:
-                seen.add(u)
-                out.append(u)
+        for u in expand_one(c, limit + 1):
+            if u in seen:
+                continue
             if len(out) >= limit:
-                truncated = True
-                return out, truncated
+                return out, True  # 确有第 limit+1 条新链接才算截断
+            seen.add(u)
+            out.append(u)
     return out, truncated

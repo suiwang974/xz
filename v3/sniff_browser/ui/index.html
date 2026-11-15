@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<title>SniffDL 嗅探浏览器</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="light">
+<header id="bar">
+  <div class="navbtns">
+    <button id="back" class="ib" title="后退" disabled>&#x2190;</button>
+    <button id="fwd" class="ib" title="前进" disabled>&#x2192;</button>
+    <button id="reload" class="ib" title="刷新">&#x21bb;</button>
+  </div>
+  <form id="addrForm" autocomplete="off">
+    <span id="lock" class="lock">&#x1f50d;</span>
+    <input id="addr" spellcheck="false" placeholder="输入网址或搜索词，回车打开（页面里的请求会被嗅探）">
+    <button id="goBtn" type="submit" class="pri">前往</button>
+  </form>
+  <div class="tools">
+    <span id="conn" class="pill wait" title="SniffDL 内核连接状态">内核：检查中</span>
+    <button id="themeBtn" class="ib" title="切换深浅色">&#x25d0;</button>
+    <button id="panelBtn" class="ib on" title="显示/隐藏资源面板">&#x2630;</button>
+  </div>
+  <div id="loadbar"></div>
+</header>
+<main id="main">
+  <section id="pageArea">
+    <div id="empty">
+      <div class="logo">Sniff<b>DL</b></div>
+      <h1>嗅探浏览器</h1>
+      <p>在这里打开视频页、网盘页或下载页，像平时一样点播放、点下载。<br>页面发出的全部请求（含 Cookie 与 Referer）都会被看到，<br>视频、音频、m3u8/DASH 和附件会出现在右侧，一键交给 SniffDL。</p>
+      <ul class="tips">
+        <li><b>m3u8 / DASH</b> 由 SniffDL 内核分段下载并合并，支持 AES-128</li>
+        <li><b>分段流</b> 播放器用 JS 逐段拉取的视频，自动拼回整段</li>
+        <li><b>POST / 跳转下载</b> 带上请求体和登录状态重新发起</li>
+      </ul>
+    </div>
+  </section>
+  <aside id="panel">
+    <div class="phead">
+      <div class="ptitle">嗅探到的资源 <span id="count" class="num">0</span></div>
+      <div class="pact">
+        <button id="allBtn" class="pri sm" disabled>全部下载</button>
+        <button id="clearBtn" class="ghost sm">清空</button>
+      </div>
+    </div>
+    <div class="chips" id="chips">
+      <span class="chip on" data-f="all">全部</span>
+      <span class="chip" data-f="video">视频</span>
+      <span class="chip" data-f="stream">流媒体</span>
+      <span class="chip" data-f="audio">音频</span>
+      <span class="chip" data-f="file">附件</span>
+    </div>
+    <div id="list"><div class="none">还没有嗅探到可下载的资源。<br>打开页面并播放视频或点下载试试。</div></div>
+  </aside>
+</main>
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -25,9 +25,11 @@ def _text(raw):
 
 def decode(url):
     """thunder:// flashget:// qqdl:// → 真实链接；不是专用链接/解不出则原样返回。"""
+    if isinstance(url, str):
+        url = url.replace("\u200b", "").replace("\ufeff", "")
     m = re.match(r"^(thunder|flashget|qqdl)://(.+)$", (url or "").strip(), re.I)
     if not m:
-        return url
+        return url.strip() if isinstance(url, str) else url
     kind, body = m.group(1).lower(), m.group(2)
     t = _text(_b64(body.split("&")[0] if kind == "flashget" else body))
     if not t:

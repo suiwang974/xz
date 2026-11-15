@@ -8,9 +8,14 @@ _LEN = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}
 
 def parse(spec):
     """'sha256:abcd…' / 'abcd…' → (algo, hexdigest)；无效返回 (None, None)。"""
-    s = (spec or "").strip().lower().replace(" ", "")
+    s = (spec or "").strip().lower()
     if not s:
         return None, None
+    # sha256sum 输出 “<hash>  文件名” / “<hash> *文件名”：只取哈希那一段
+    m0 = re.match(r"^([0-9a-f]{32,128})\s+\*?\S.*$", s)
+    if m0:
+        s = m0.group(1)
+    s = re.sub(r"^(md5|sha1|sha256|sha512)sum\b", r"\1", s).replace(" ", "")
     algo = None
     m = re.match(r"^(md5|sha1|sha-1|sha256|sha-256|sha512|sha-512)[:=]?(.*)$", s)
     if m:

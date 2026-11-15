@@ -40,6 +40,9 @@ REQUIRED_DATA = [
     ("assets/SniffDL.ico", "程序图标"),
     ("extension/manifest.json", "浏览器扩展"),
     ("ui/index.html", "内核界面 ui/"),
+    ("sniff_browser/main.js", "嗅探浏览器入口"),
+    ("sniff_browser/preload.js", "嗅探浏览器 preload"),
+    ("sniff_browser/package.json", "嗅探浏览器 package.json"),
 ]
 
 CN_DIRNAME = "自检 中文目录"
